@@ -1,0 +1,27 @@
+name: Build unsigned IPA
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          set -o pipefail
+          xcodebuild -project OsuRelax.xcodeproj -target OsuRelax -configuration Release \
+            -sdk iphoneos SYMROOT="$PWD/build" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build | tee build.log
+      - name: Package
+        run: |
+          mkdir Payload
+          cp -R build/Release-iphoneos/OsuRelax.app Payload/
+          zip -qr OsuRelax-unsigned.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OsuRelax-unsigned
+          path: OsuRelax-unsigned.ipa
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-log
+          path: build.log

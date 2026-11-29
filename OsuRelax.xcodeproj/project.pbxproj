@@ -1,0 +1,24 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 77;
+	objects = {
+		AA0000000000000000000001 = { isa = PBXProject; buildConfigurationList = AA0000000000000000000008; compatibilityVersion = "Xcode 16.0"; mainGroup = AA0000000000000000000002; productRefGroup = AA0000000000000000000004; projectDirPath = ""; projectRoot = ""; targets = (AA0000000000000000000007); attributes = { LastUpgradeCheck = 1600; }; };
+		AA0000000000000000000002 = { isa = PBXGroup; children = (AA0000000000000000000003, AA000000000000000000000F, AA0000000000000000000004); sourceTree = "<group>"; };
+		AA0000000000000000000003 = { isa = PBXFileSystemSynchronizedRootGroup; path = OsuRelax; sourceTree = "<group>"; };
+		AA0000000000000000000004 = { isa = PBXGroup; children = (AA0000000000000000000005); name = Products; sourceTree = "<group>"; };
+		AA0000000000000000000005 = { isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = OsuRelax.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		AA0000000000000000000006 = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		AA0000000000000000000007 = { isa = PBXNativeTarget; name = OsuRelax; productName = OsuRelax; productType = "com.apple.product-type.application"; productReference = AA0000000000000000000005; buildConfigurationList = AA000000000000000000000B; buildPhases = (AA0000000000000000000006, AA000000000000000000000E); buildRules = (); dependencies = (); fileSystemSynchronizedGroups = (AA0000000000000000000003); };
+		AA0000000000000000000008 = { isa = XCConfigurationList; buildConfigurations = (AA0000000000000000000009, AA000000000000000000000A); defaultConfigurationName = Release; };
+		AA0000000000000000000009 = { isa = XCBuildConfiguration; name = Debug; buildSettings = { SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 17.0; SWIFT_VERSION = 5.0; CLANG_ENABLE_MODULES = YES; ONLY_ACTIVE_ARCH = YES; SWIFT_OPTIMIZATION_LEVEL = "-Onone"; DEBUG_INFORMATION_FORMAT = dwarf; }; };
+		AA000000000000000000000A = { isa = XCBuildConfiguration; name = Release; buildSettings = { SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 17.0; SWIFT_VERSION = 5.0; CLANG_ENABLE_MODULES = YES; SWIFT_COMPILATION_MODE = wholemodule; }; };
+		AA000000000000000000000B = { isa = XCConfigurationList; buildConfigurations = (AA000000000000000000000C, AA000000000000000000000D); defaultConfigurationName = Release; };
+		AA000000000000000000000C = { isa = XCBuildConfiguration; name = Debug; buildSettings = { CODE_SIGN_STYLE = Automatic; GENERATE_INFOPLIST_FILE = NO; INFOPLIST_FILE = Info.plist; PRODUCT_BUNDLE_IDENTIFIER = com.example.osurelax; PRODUCT_NAME = "$(TARGET_NAME)"; TARGETED_DEVICE_FAMILY = "1,2"; LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks"); }; };
+		AA000000000000000000000D = { isa = XCBuildConfiguration; name = Release; buildSettings = { CODE_SIGN_STYLE = Automatic; GENERATE_INFOPLIST_FILE = NO; INFOPLIST_FILE = Info.plist; PRODUCT_BUNDLE_IDENTIFIER = com.example.osurelax; PRODUCT_NAME = "$(TARGET_NAME)"; TARGETED_DEVICE_FAMILY = "1,2"; LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks"); }; };
+		AA000000000000000000000E = { isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		AA000000000000000000000F = { isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+	};
+	rootObject = AA0000000000000000000001;
+}
