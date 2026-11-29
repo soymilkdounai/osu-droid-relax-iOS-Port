@@ -13,8 +13,9 @@ final class MainMenuScene: SKScene, UIDocumentPickerDelegate {
         guard children.isEmpty else { return }
         scaleMode = .aspectFit
         let background = Assets.sprite("menu-background")
-        let height = background.size.height * size.width / background.size.width
-        background.size = CGSize(width: size.width, height: height)
+        // Fill the screen so that 4:3 iPads get no bars above and below.
+        let fill = max(size.width / background.size.width, size.height / background.size.height)
+        background.size = CGSize(width: background.size.width * fill, height: background.size.height * fill)
         background.position = CGPoint(x: size.width / 2, y: size.height / 2)
         background.zPosition = -10
         addChild(background)
@@ -24,18 +25,46 @@ final class MainMenuScene: SKScene, UIDocumentPickerDelegate {
         addChild(logo)
 
         let scale = size.width / 1024
-        // Android positions the unscaled 586 x 92 sprite, then scales it about its centre.
-        let x = size.width / 3 + 270 - size.width / 2.5 + 293
+        // Android positions the unscaled 586 x 92 sprite while the logo is still centred,
+        // then scales it about its centre.
         let spacing = 92 + 40 * scale
         for (i, button) in buttons.enumerated() {
-            button.position = CGPoint(x: x, y: size.height / 2 + spacing * CGFloat(1 - i))
+            button.position = CGPoint(x: buttonX - 100, y: size.height / 2 + spacing * CGFloat(1 - i))
             button.size = CGSize(width: 586 * scale, height: 92 * scale)
             button.alpha = 0
             addChild(button)
         }
         applyTextures()
+        addDownloadTab()
         Sounds.shared.preload(["menuhit"])
     }
+
+    /// The tab on the right edge that opens the beatmap downloader.
+    private func addDownloadTab() {
+        let tab = SKShapeNode(rectOf: CGSize(width: 90, height: 280), cornerRadius: 14)
+        tab.name = "downloader"
+        tab.fillColor = UIColor(white: 0.1, alpha: 0.6)
+        tab.strokeColor = UIColor(white: 1, alpha: 0.25)
+        tab.position = CGPoint(x: size.width - 31, y: size.height / 2)
+        tab.zPosition = 20
+        let label = SKLabelNode(text: "\u{2913}  Download Beatmaps")
+        label.fontName = "HelveticaNeue"
+        label.fontSize = 24
+        label.verticalAlignmentMode = .center
+        label.zRotation = -.pi / 2
+        label.position.x = -9
+        tab.addChild(label)
+        addChild(tab)
+    }
+
+    private func openDownloader() {
+        let downloader = BeatmapDownloaderController()
+        downloader.modalPresentationStyle = .fullScreen
+        controller?.present(downloader, animated: true)
+    }
+
+    /// Resting x position of the open menu buttons (their centre).
+    private var buttonX: CGFloat { size.width / 2 + 270 - size.width / 2.5 + 293 }
 
     private func applyTextures() {
         let names = secondMenu ? ["solo", "multi", "back"] : ["play", "options", "exit"]
@@ -44,7 +73,10 @@ final class MainMenuScene: SKScene, UIDocumentPickerDelegate {
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let p = touches.first?.location(in: self) else { return }
-        if expanded, let index = buttons.firstIndex(where: { $0.contains(p) }), !logo.contains(p) {
+        if childNode(withName: "downloader")?.contains(p) == true {
+            Sounds.shared.play("menuhit")
+            openDownloader()
+        } else if expanded, let index = buttons.firstIndex(where: { $0.contains(p) }), !logo.contains(p) {
             Sounds.shared.play("menuhit")
             switch (index, secondMenu) {
             case (0, false): secondMenu = true; applyTextures()
@@ -60,7 +92,13 @@ final class MainMenuScene: SKScene, UIDocumentPickerDelegate {
             let move = SKAction.moveTo(x: expanded ? size.width / 3 : size.width / 2, duration: 0.3)
             move.timingMode = .easeOut
             logo.run(move)
-            buttons.forEach { $0.run(.fadeAlpha(to: expanded ? 0.9 : 0, duration: 0.3)) }
+            for button in buttons {
+                button.removeAllActions()
+                if expanded { button.position.x = buttonX - 100 }
+                let slide = SKAction.moveTo(x: expanded ? buttonX : buttonX - 50, duration: expanded ? 0.5 : 0.3)
+                slide.timingMode = .easeOut
+                button.run(.group([slide, .fadeAlpha(to: expanded ? 0.9 : 0, duration: 0.3)]))
+            }
         }
     }
 
