@@ -43,6 +43,8 @@ enum Skin {
         var comboColors: [UIColor] = []
         var hitCirclePrefix = "default"
         var scorePrefix = "score"
+        var sliderBorder: UIColor?
+        var sliderTrack: UIColor?
     }
 
     private static var cached: (name: String, config: Config)?
@@ -62,6 +64,11 @@ enum Skin {
                     Double($0.trimmingCharacters(in: .whitespaces))
                 }), rgb.count >= 3 {
                     config.comboColors.append(UIColor(red: rgb[0] / 255, green: rgb[1] / 255, blue: rgb[2] / 255, alpha: 1))
+                } else if key == "sliderborder" || key == "slidertrackoverride", let rgb = Optional(value.split(separator: ",").compactMap {
+                    Double($0.trimmingCharacters(in: .whitespaces))
+                }), rgb.count >= 3 {
+                    let c = UIColor(red: rgb[0] / 255, green: rgb[1] / 255, blue: rgb[2] / 255, alpha: 1)
+                    if key == "sliderborder" { config.sliderBorder = c } else { config.sliderTrack = c }
                 } else if key == "hitcircleprefix" {
                     config.hitCirclePrefix = value.replacingOccurrences(of: "\\", with: "/")
                 } else if key == "scoreprefix" {

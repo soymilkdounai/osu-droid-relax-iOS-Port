@@ -74,7 +74,7 @@ final class MainMenuScene: SKScene {
         addChild(cover)
         let welcome = Assets.sprite("welcome")
         let ws = min(1.6, size.width * 0.5 / welcome.size.width)
-        welcome.position = CGPoint(x: size.width / 2, y: size.height / 2)
+        welcome.position = .zero
         welcome.alpha = 0
         welcome.setScale(ws * 1.25)
         welcome.yScale = ws * 0.1

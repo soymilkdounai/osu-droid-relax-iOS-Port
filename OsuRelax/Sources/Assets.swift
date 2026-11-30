@@ -10,11 +10,14 @@ enum Assets {
 
     private static var textures: [String: SKTexture] = [:]
     private static var sizes: [String: CGSize] = [:]
-    private static var missing = Set<String>()
+    private static var customCache: [String: URL?] = [:]
+    private static var bundleCache: [String: Bool] = [:]
 
     static func resetCache() {
         textures.removeAll()
         sizes.removeAll()
+        customCache.removeAll()
+        bundleCache.removeAll()
     }
 
     private static func bundlePath(_ name: String) -> String? {
@@ -27,6 +30,13 @@ enum Assets {
     }
 
     private static func customFile(_ name: String) -> URL? {
+        if let cached = customCache[name] { return cached }
+        let found = lookupCustom(name)
+        customCache[name] = .some(found)
+        return found
+    }
+
+    private static func lookupCustom(_ name: String) -> URL? {
         let folders = [beatmapFolder, Skin.activeURL].compactMap { $0 }
         for folder in folders {
             for suffix in ["@2x.png", ".png"] {
@@ -38,7 +48,43 @@ enum Assets {
     }
 
     static func exists(_ name: String) -> Bool {
-        customFile(name) != nil || bundlePath(name) != nil
+        customFile(name) != nil || inBundle(name)
+    }
+
+    private static func inBundle(_ name: String) -> Bool {
+        if let known = bundleCache[name] { return known }
+        let found = bundlePath(name) != nil
+        bundleCache[name] = found
+        return found
+    }
+
+    /// True when the skin (or beatmap) provides this image itself.
+    static func hasCustom(_ name: String) -> Bool { customFile(name) != nil }
+
+    /// Size the image really has (an @2x image counts half), used for HUD pieces that skins resize.
+    static func nativeSize(_ name: String) -> CGSize {
+        if let url = customFile(name), let image = UIImage(contentsOfFile: url.path), let cg = image.cgImage {
+            let f: CGFloat = url.lastPathComponent.contains("@2x") ? 2 : 1
+            return CGSize(width: CGFloat(cg.width) / f, height: CGFloat(cg.height) / f)
+        }
+        return size(name)
+    }
+
+    static func nativeSprite(_ name: String) -> SKSpriteNode {
+        SKSpriteNode(texture: texture(name), size: nativeSize(name))
+    }
+
+    /// Names of an animation's frames, preferring the skin: name0, name1, ..., then a single name.
+    static func frameNames(_ prefix: String, separator: String = "") -> [String] {
+        for custom in [true, false] {
+            func has(_ n: String) -> Bool { custom ? hasCustom(n) : inBundle(n) }
+            var names: [String] = []
+            var i = 0
+            while has("\(prefix)\(separator)\(i)") { names.append("\(prefix)\(separator)\(i)"); i += 1 }
+            if names.isEmpty, has(prefix) { names = [prefix] }
+            if !names.isEmpty { return names }
+        }
+        return []
     }
 
     static func texture(_ name: String) -> SKTexture {
@@ -72,14 +118,8 @@ enum Assets {
         SKSpriteNode(texture: texture(name), size: size(name))
     }
 
-    /// name0, name1, ... while images exist (falls back to the single un-numbered image).
-    static func frames(_ prefix: String) -> [SKTexture] {
-        var result: [SKTexture] = []
-        var i = 0
-        while exists("\(prefix)\(i)") { result.append(texture("\(prefix)\(i)")); i += 1 }
-        if result.isEmpty, exists(prefix) { result = [texture(prefix)] }
-        return result
-    }
+    /// Frames of an animation (skin first).
+    static func frames(_ prefix: String) -> [SKTexture] { frameNames(prefix).map(texture) }
 
     /// Digits/symbols for HUD numbers and combo numbers.
     static func glyph(_ c: Character, prefix: String) -> SKSpriteNode? {

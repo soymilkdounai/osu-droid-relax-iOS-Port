@@ -32,8 +32,10 @@ final class ObjectNode: SKNode {
     private(set) var events: [SliderEvent] = []
     private var path: SliderPath?
     private var spans = 1
-    private var border: SKShapeNode?
-    private var track: SKShapeNode?
+    private let body = SKNode()
+    private var borderStamps: [SKSpriteNode] = []
+    private var trackStamps: [SKSpriteNode] = []
+    private var visibleStamps: ClosedRange<Int>?
     private var drawnRange: (Double, Double) = (-1, -1)
     private var ball: SKSpriteNode?
     private var follow: SKSpriteNode?
@@ -77,23 +79,26 @@ final class ObjectNode: SKNode {
         if case let .slider(path, spans, spanDuration, tickInterval) = object.kind {
             self.path = path
             self.spans = spans
-            let line = CGMutablePath()
-            line.addLines(between: path.points.map(convert))
-            let border = SKShapeNode(path: line)
-            let track = SKShapeNode(path: line)
-            for (shape, width, stroke) in [(border, 128 * scale, UIColor.white), (track, 116 * scale, darkened(color, 0.35))] {
-                shape.strokeColor = stroke
-                shape.lineWidth = width
-                shape.lineCap = .round
-                shape.lineJoin = .round
+            // The body is a row of pre-rendered discs: snaking just shows or hides sprites, so nothing is re-drawn per frame.
+            let polyline = path.points.map(convert)
+            let borderSize = 122 * scale, trackSize = 112 * scale
+            let borderColor = Skin.config.sliderBorder ?? .white
+            let trackColor = Skin.config.sliderTrack ?? darkened(color, 0.35)
+            let disc = Self.discTexture
+            for point in Self.resample(polyline, spacing: max(2, borderSize * 0.16)) {
+                for (list, size, tint, z) in [(0, borderSize, borderColor, CGFloat(0)), (1, trackSize, trackColor, CGFloat(0.0005))] {
+                    let sprite = SKSpriteNode(texture: disc, size: CGSize(width: size, height: size))
+                    sprite.color = tint
+                    sprite.colorBlendFactor = 1
+                    sprite.position = point
+                    sprite.zPosition = z
+                    sprite.isHidden = true
+                    body.addChild(sprite)
+                    if list == 0 { borderStamps.append(sprite) } else { trackStamps.append(sprite) }
+                }
             }
-            border.zPosition = 0
-            track.zPosition = 0.0005
-            addChild(border)
-            addChild(track)
-            self.border = border
-            self.track = track
-            drawnRange = (0, 1)
+            addChild(body)
+            drawnRange = (-1, -1)
             buildEvents(path: path, spans: spans, spanDuration: spanDuration, tickInterval: tickInterval, color: color)
         }
 
@@ -183,7 +188,9 @@ final class ObjectNode: SKNode {
         }
 
         let frames = Assets.frames("sliderb")
-        let ball = SKSpriteNode(texture: frames.first ?? Assets.texture("sliderb0"), size: Assets.size("sliderb0"))
+        let base = Assets.size("sliderb0").width
+        let ratio = (frames.first.map { $0.size().height / max(1, $0.size().width) }) ?? 1
+        let ball = SKSpriteNode(texture: frames.first, size: CGSize(width: base, height: base * ratio))
         if frames.count > 1 { ball.run(.repeatForever(.animate(with: frames, timePerFrame: 0.05))) }
         ball.setScale(scale)
         ball.isHidden = true
@@ -216,7 +223,7 @@ final class ObjectNode: SKNode {
         approach.setScale(scale * (1 + 2 * CGFloat(max(0, untilHit) / preempt)))
         if untilHit < 0 { approach.isHidden = true }
 
-        if let path, border != nil {
+        if path != nil, !trackStamps.isEmpty {
             var from = 0.0, to = 1.0
             if cfg.snakeIn {
                 to = min(1, max(0, t / (preempt * 0.5)))
@@ -232,19 +239,60 @@ final class ObjectNode: SKNode {
             }
             if abs(from - drawnRange.0) > 0.002 || abs(to - drawnRange.1) > 0.002 {
                 drawnRange = (from, to)
-                let shape = CGMutablePath()
-                let pts = path.points(from: from, to: to).map(convert)
-                if pts.count > 1 { shape.addLines(between: pts) }
-                border?.path = shape
-                track?.path = shape
+                let last = Double(trackStamps.count - 1)
+                setStamps(Int((from * last).rounded(.down)), Int((to * last).rounded(.up)))
             }
             if hiddenMod, now > object.time {
-                let fade = CGFloat(max(0, 1 - (now - object.time) / max(1, object.endTime - object.time)))
-                border?.alpha = fade
-                track?.alpha = fade
+                body.alpha = CGFloat(max(0, 1 - (now - object.time) / max(1, object.endTime - object.time)))
             }
         }
         spinner?.refresh(now: now, start: object.time, end: object.endTime)
+    }
+
+    private func setStamps(_ lo: Int, _ hi: Int) {
+        let old = visibleStamps
+        let new = lo <= hi ? lo...hi : nil
+        let from = min(old?.lowerBound ?? lo, lo), to = max(old?.upperBound ?? hi, hi)
+        guard from <= to else { return }
+        for i in max(0, from)...min(trackStamps.count - 1, to) {
+            let hidden = !(new?.contains(i) ?? false)
+            borderStamps[i].isHidden = hidden
+            trackStamps[i].isHidden = hidden
+        }
+        visibleStamps = new
+    }
+
+    private static let discTexture: SKTexture = {
+        let d: CGFloat = 256
+        let image = UIGraphicsImageRenderer(size: CGSize(width: d, height: d)).image { ctx in
+            UIColor.white.setFill()
+            ctx.cgContext.fillEllipse(in: CGRect(x: 1, y: 1, width: d - 2, height: d - 2))
+        }
+        return SKTexture(image: image)
+    }()
+
+    private static func resample(_ points: [CGPoint], spacing: CGFloat) -> [CGPoint] {
+        guard var last = points.first else { return [] }
+        var result = [last]
+        var carried: CGFloat = 0
+        for next in points.dropFirst() {
+            var segment = hypot(next.x - last.x, next.y - last.y)
+            guard segment > 0 else { continue }
+            let dx = (next.x - last.x) / segment, dy = (next.y - last.y) / segment
+            var start = last
+            var need = spacing - carried
+            while segment >= need {
+                start = CGPoint(x: start.x + dx * need, y: start.y + dy * need)
+                result.append(start)
+                segment -= need
+                need = spacing
+                carried = 0
+            }
+            carried += segment
+            last = next
+        }
+        if let end = points.last, let tail = result.last, hypot(end.x - tail.x, end.y - tail.y) > 1 { result.append(end) }
+        return result
     }
 
     func placeBall(at position: CGPoint) {

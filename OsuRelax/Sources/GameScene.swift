@@ -56,7 +56,12 @@ final class GameScene: SKScene {
     // HUD
     private let hud = SKNode()
     private let scoreNode = SKNode(), accuracyNode = SKNode(), comboNode = SKNode()
-    private let healthColour = Assets.sprite("scorebar-colour")
+    private var healthMask = SKSpriteNode()
+    private var healthMarker = SKSpriteNode()
+    private var healthOrigin = CGPoint.zero
+    private var healthFillSize = CGSize.zero
+    private var healthNewStyle = false
+    private var shownHealth: CGFloat = 1
     private let progressBar = SKSpriteNode(color: UIColor(white: 1, alpha: 0.6), size: CGSize(width: 1, height: 4))
     private let fpsLabel = SKLabelNode(fontNamed: "Menlo-Bold")
     private let statsLabel = SKLabelNode(fontNamed: "Menlo-Bold")
@@ -150,6 +155,12 @@ final class GameScene: SKScene {
         player = p
         loadingLabel.removeFromParent()
 
+        var names = ["hitcircle", "hitcircleoverlay", "approachcircle", "sliderfollowcircle", "sliderendcircle",
+                     "sliderendcircleoverlay", "sliderscorepoint", "reversearrow", "cursor",
+                     "hit300", "hit100", "hit50", "hit0", "lighting"] + Assets.frameNames("sliderb")
+        names += (0...9).flatMap { ["\(Skin.config.hitCirclePrefix)-\($0)", "\(Skin.config.scorePrefix)-\($0)"] }
+        SKTexture.preload(names.filter(Assets.exists).map(Assets.texture)) {}
+
         let setOffset = Double(Library.sets.first { $0.folder == map.folder.lastPathComponent }?.offset ?? 0)
         latency = AVAudioSession.sharedInstance().outputLatency * 1000 + cfg.offset + setOffset
         leadIn = max(1500, Difficulty(map: map, mods: mods).preempt - (map.objects.first?.time ?? 0) + 500)
@@ -175,14 +186,7 @@ final class GameScene: SKScene {
     private func buildHUD() {
         hud.zPosition = 500
         addChild(hud)
-        let bg = Assets.sprite("scorebar-bg")
-        bg.anchorPoint = CGPoint(x: 0, y: 1)
-        bg.position = CGPoint(x: 10, y: size.height - 10)
-        hud.addChild(bg)
-        healthColour.anchorPoint = CGPoint(x: 0, y: 0.5)
-        healthColour.position = CGPoint(x: 25, y: -bg.size.height / 2)
-        bg.addChild(healthColour)
-        healthColour.zPosition = 0.1
+        buildHealthBar()
 
         scoreNode.position = CGPoint(x: size.width - 14, y: size.height - 36)
         accuracyNode.position = CGPoint(x: size.width - 14, y: size.height - 80)
@@ -216,6 +220,49 @@ final class GameScene: SKScene {
 
         hud.isHidden = cfg.hideUI
         refreshHUD(force: true)
+    }
+
+    /// Health bar placed like HUDHealthBar.kt: fill inset in the background, cropped from the right.
+    private func buildHealthBar() {
+        let bg = Assets.nativeSprite("scorebar-bg")
+        bg.anchorPoint = CGPoint(x: 0, y: 1)
+        bg.position = CGPoint(x: 0, y: size.height)
+        hud.addChild(bg)
+
+        healthNewStyle = Assets.hasCustom("scorebar-marker")
+        let name = Assets.frameNames("scorebar-colour", separator: "-").first
+            ?? Assets.frameNames("scorebar-colour").first ?? "scorebar-colour"
+        let fill = Assets.nativeSprite(name)
+        fill.anchorPoint = CGPoint(x: 0, y: 1)
+        healthFillSize = fill.size
+        healthOrigin = healthNewStyle ? CGPoint(x: 12, y: -12.48) : CGPoint(x: 4.8, y: -16)
+
+        let crop = SKCropNode()
+        crop.position = healthOrigin
+        crop.zPosition = 0.1
+        healthMask = SKSpriteNode(color: .white, size: fill.size)
+        healthMask.anchorPoint = CGPoint(x: 0, y: 1)
+        crop.maskNode = healthMask
+        crop.addChild(fill)
+        bg.addChild(crop)
+
+        healthMarker = Assets.nativeSprite(healthNewStyle ? "scorebar-marker" : "scorebar-ki")
+        healthMarker.zPosition = 0.2
+        if healthNewStyle { healthMarker.blendMode = .add }
+        bg.addChild(healthMarker)
+        updateHealthBar(immediately: true)
+    }
+
+    private func updateHealthBar(immediately: Bool = false) {
+        let target = CGFloat(max(0, min(1, health.value)))
+        shownHealth = immediately ? target : shownHealth + (target - shownHealth) * 0.25
+        healthMask.size.width = max(0.01, healthFillSize.width * shownHealth)
+        healthMarker.position = CGPoint(x: healthOrigin.x + healthFillSize.width * shownHealth,
+                                        y: healthOrigin.y - healthFillSize.height / 2)
+        if !healthNewStyle {
+            let name = health.value < 0.2 ? "scorebar-kidanger2" : health.value < 0.5 ? "scorebar-kidanger" : "scorebar-ki"
+            if Assets.exists(name) { healthMarker.texture = Assets.texture(name) }
+        }
     }
 
     // MARK: coordinates
@@ -705,7 +752,7 @@ final class GameScene: SKScene {
                 number.run(.scale(to: 1, duration: 0.12))
             }
         }
-        healthColour.xScale = CGFloat(max(0.0001, health.value))
+        updateHealthBar()
         if cfg.showStats {
             statsLabel.text = "300:\(score.n300)  100:\(score.n100)  50:\(score.n50)  X:\(score.misses)"
         }

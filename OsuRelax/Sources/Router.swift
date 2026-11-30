@@ -23,13 +23,7 @@ final class Router {
 
     func showSongSelect() {
         dismissAll { [self] in
-            let scene = MainMenuScene(size: sceneSize)
-            scene.playIntro = false
-            scene.showsMenu = false
-            skView?.presentScene(scene)
-            let controller = SongSelectController()
-            controller.modalPresentationStyle = .fullScreen
-            host?.present(controller, animated: false)
+            skView?.presentScene(SongSelectScene(size: sceneSize), transition: .fade(withDuration: 0.3))
         }
     }
 
