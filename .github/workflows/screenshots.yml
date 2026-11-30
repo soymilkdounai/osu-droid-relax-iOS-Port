@@ -1,0 +1,49 @@
+name: iPhone and iPad screenshots
+on: workflow_dispatch
+jobs:
+  shots:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch Ogg Vorbis decoder
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/nothings/stb/master/stb_vorbis.c -o OsuRelax/Sources/stb_vorbis.c
+      - name: Build for simulator
+        run: |
+          set -o pipefail
+          xcodebuild -project OsuRelax.xcodeproj -target OsuRelax -configuration Debug \
+            -sdk iphonesimulator -arch arm64 SYMROOT="$PWD/simbuild" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build | tee build.log
+      - name: Screenshots
+        run: |
+          mkdir -p shots
+          xcrun simctl list devices available | tee devices.txt
+          BUNDLE=com.example.osurelax
+          for NAME in "iPhone SE (3rd generation)" "iPhone 16" "iPhone 16 Pro Max" "iPad (10th generation)" "iPad Pro 13-inch (M4)"; do
+            UDID=$(grep -F "    $NAME (" devices.txt | head -1 | grep -oE '[0-9A-F]{8}-([0-9A-F]{4}-){3}[0-9A-F]{12}' || true)
+            if [ -z "$UDID" ]; then echo "skip $NAME (not installed)"; continue; fi
+            SAFE=$(echo "$NAME" | tr -c 'A-Za-z0-9' '_')
+            xcrun simctl boot "$UDID" || true
+            xcrun simctl bootstatus "$UDID" -b
+            xcrun simctl install "$UDID" simbuild/Debug-iphonesimulator/OsuRelax.app
+            for MODE in menu select play; do
+              xcrun simctl terminate "$UDID" $BUNDLE 2>/dev/null || true
+              xcrun simctl launch "$UDID" $BUNDLE -demo $MODE
+              if [ "$MODE" = play ]; then sleep 8; else sleep 6; fi
+              xcrun simctl io "$UDID" screenshot "shots/${SAFE}_${MODE}.png"
+            done
+            xcrun simctl shutdown "$UDID" || true
+          done
+          ls shots
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screenshots
+          path: shots
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sim-build-log
+          path: |
+            build.log
+            devices.txt

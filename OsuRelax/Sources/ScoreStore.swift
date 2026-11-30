@@ -9,6 +9,7 @@ struct ScoreRecord: Codable {
     var mods: Mods
     var date: Double
     var n300: Int, n100: Int, n50: Int, misses: Int
+    var stars: Double? = nil
 }
 
 /// Local score history, best 30 per beatmap difficulty.
@@ -22,6 +23,15 @@ enum ScoreStore {
     private static var all: [ScoreRecord] = {
         (try? JSONDecoder().decode([ScoreRecord].self, from: Data(contentsOf: file))) ?? []
     }()
+
+    static var count: Int { all.count }
+
+    /// Highest-scoring record of each beatmap difficulty.
+    static func bestPerMap() -> [ScoreRecord] {
+        var best: [String: ScoreRecord] = [:]
+        for r in all where r.score > (best[r.map]?.score ?? -1) { best[r.map] = r }
+        return Array(best.values)
+    }
 
     static func scores(for map: String) -> [ScoreRecord] {
         all.filter { $0.map == map }.sorted { $0.score > $1.score }

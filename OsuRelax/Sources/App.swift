@@ -48,10 +48,13 @@ final class GameViewController: UIViewController {
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         guard skView.scene == nil, view.bounds.width > view.bounds.height else { return }
-        // Same virtual resolution as Android: 1280 wide, height follows the screen.
+        // Virtual width is fixed at 1280 and the height follows the device's real aspect ratio, so every iPad and
+        // iPhone gets a full-screen layout; side safe-area insets keep corner UI clear of notches.
         let size = CGSize(width: 1280, height: (1280 * view.bounds.height / view.bounds.width).rounded())
         Router.shared.sceneSize = size
-        Router.shared.showMenu(intro: true)
+        let inset = max(view.safeAreaInsets.left, view.safeAreaInsets.right)
+        Router.shared.safeInset = inset * size.width / view.bounds.width
+        if let demo = DemoMode.mode { DemoMode.start(demo) } else { Router.shared.showMenu(intro: true) }
     }
 
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .landscape }

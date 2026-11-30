@@ -30,7 +30,6 @@ final class ModsSheetController: UIViewController {
                 let b = UIButton(type: .system)
                 var config = UIButton.Configuration.plain()
                 config.image = UIImage(cgImage: Assets.texture(kind.icon).cgImage(), scale: 1, orientation: .up).withRenderingMode(.alwaysOriginal)
-                config.title = kind.title
                 config.imagePlacement = .top
                 config.baseForegroundColor = .white
                 config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { var a = $0; a.font = .systemFont(ofSize: 12); return a }

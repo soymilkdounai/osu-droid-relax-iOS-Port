@@ -23,12 +23,9 @@ final class Sounds {
         var found: URL?
         let folders = [beatmapFolder, Skin.activeURL].compactMap { $0 }
         search: for folder in folders {
-            for ext in ["wav", "mp3", "ogg"] {
-                let candidate = folder.appendingPathComponent("\(name).\(ext)")
-                if FileManager.default.fileExists(atPath: candidate.path) {
-                    found = AudioLoader.playableURLSync(candidate)
-                    if found != nil { break search }
-                }
+            if let candidate = Skin.find(name, extensions: [".wav", ".mp3", ".ogg"], in: folder) {
+                found = AudioLoader.playableURLSync(candidate)
+                if found != nil { break search }
             }
         }
         if found == nil { found = Bundle.main.url(forResource: name, withExtension: "wav") }

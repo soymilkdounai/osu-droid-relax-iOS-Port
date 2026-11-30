@@ -24,6 +24,50 @@ struct BeatmapSet: Decodable {
     let beatmaps: [Difficulty]
 }
 
+extension BeatmapSet {
+    /// Reads a set from JSON written with either snake_case or camelCase keys, tolerating missing fields.
+    static func lenient(_ d: [String: Any]) -> BeatmapSet? {
+        func value(_ dict: [String: Any], _ keys: String...) -> Any? {
+            for k in keys { if let v = dict[k], !(v is NSNull) { return v } }
+            return nil
+        }
+        func int(_ v: Any?) -> Int? { (v as? Int) ?? (v as? Double).map(Int.init) ?? (v as? String).flatMap(Int.init) }
+        func double(_ v: Any?) -> Double? { (v as? Double) ?? (v as? Int).map(Double.init) ?? (v as? String).flatMap(Double.init) }
+        guard let id = int(value(d, "id", "beatmapset_id", "beatmapsetId", "set_id")) else { return nil }
+        let rows = (value(d, "beatmaps", "difficulties", "diffs") as? [[String: Any]]) ?? []
+        let diffs: [Difficulty] = rows.compactMap { r in
+            guard let bid = int(value(r, "id", "beatmap_id", "beatmapId")) else { return nil }
+            return Difficulty(id: bid, version: (value(r, "version", "name") as? String) ?? "?",
+                              difficultyRating: double(value(r, "difficulty_rating", "difficultyRating", "stars", "star_rating")) ?? 0,
+                              ar: double(value(r, "ar")), cs: double(value(r, "cs")),
+                              drain: double(value(r, "drain", "hp")), accuracy: double(value(r, "accuracy", "od")),
+                              bpm: double(value(r, "bpm")), hitLength: int(value(r, "hit_length", "hitLength", "total_length")))
+        }
+        let card = ((value(d, "covers") as? [String: Any]).flatMap { value($0, "card", "cover") } as? String)
+            ?? "https://assets.ppy.sh/beatmaps/\(id)/covers/card.jpg"
+        return BeatmapSet(id: id, title: (value(d, "title") as? String) ?? "Unknown",
+                          titleUnicode: value(d, "title_unicode", "titleUnicode") as? String,
+                          artist: (value(d, "artist") as? String) ?? "Unknown",
+                          artistUnicode: value(d, "artist_unicode", "artistUnicode") as? String,
+                          creator: (value(d, "creator", "mapper") as? String) ?? "",
+                          ranked: int(value(d, "ranked", "status")) ?? 0,
+                          covers: Covers(card: card), beatmaps: diffs)
+    }
+
+    /// Accepts a bare array or an object wrapping one (data / beatmapsets / results).
+    static func parsePage(_ data: Data) throws -> [BeatmapSet] {
+        let json = try JSONSerialization.jsonObject(with: data)
+        var array = json as? [[String: Any]]
+        if array == nil, let object = json as? [String: Any] {
+            for key in ["data", "beatmapsets", "beatmapSets", "results", "sets", "items"] {
+                if let found = object[key] as? [[String: Any]] { array = found; break }
+            }
+        }
+        guard let array else { throw URLError(.cannotParseResponse) }
+        return array.compactMap(lenient)
+    }
+}
+
 enum Mirror: String, CaseIterable {
     case osuDirect = "osu.direct", catboy = "catboy.best"
 
@@ -33,7 +77,7 @@ enum Mirror: String, CaseIterable {
     }
 
     var searchURL: String { self == .osuDirect ? "https://osu.direct/api/v2/search" : "https://catboy.best/api/v2/search" }
-    var limitKey: String { self == .osuDirect ? "amount" : "limit" }
+    var limitKey: String { "amount" }
     func downloadURL(_ id: Int) -> URL? {
         URL(string: self == .osuDirect ? "https://osu.direct/api/d/\(id)" : "https://catboy.best/d/\(id)")
     }
@@ -210,7 +254,7 @@ final class BeatmapDownloaderController: UIViewController, UICollectionViewDataS
     }
 
     private func close() {
-        preview?.pause()
+        stopPreview()
         dismiss(animated: true)
     }
 
@@ -270,33 +314,59 @@ final class BeatmapDownloaderController: UIViewController, UICollectionViewDataS
         message.text = nil
         spinner.startAnimating()
 
-        var url = URLComponents(string: Mirror.current.searchURL)!
-        url.queryItems = [
-            URLQueryItem(name: "sort", value: "\(sort.1):\(descending ? "desc" : "asc")"),
-            URLQueryItem(name: "mode", value: "0"),
-            URLQueryItem(name: "query", value: query),
-            URLQueryItem(name: "offset", value: String(sets.count)),
-            URLQueryItem(name: Mirror.current.limitKey, value: String(Self.pageSize))
-        ]
-        if let status { url.queryItems?.append(URLQueryItem(name: "status", value: String(status))) }
+        let mirror = Mirror.current
+        let offset = sets.count
         let requested = generation
+        let query = self.query, sortValue = "\(sort.1):\(descending ? "desc" : "asc")", status = self.status
 
         Task { @MainActor [weak self] in
             do {
-                let (data, response) = try await URLSession.shared.data(from: url.url!)
-                guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
-                let decoder = JSONDecoder()
-                decoder.keyDecodingStrategy = .convertFromSnakeCase
-                let page = try decoder.decode([BeatmapSet].self, from: data)
+                // The first attempt uses every filter; catboy.best is retried with only the basics in case it rejects one.
+                var attempts: [[URLQueryItem]] = [[
+                    URLQueryItem(name: "sort", value: sortValue), URLQueryItem(name: "mode", value: "0"),
+                    URLQueryItem(name: "query", value: query), URLQueryItem(name: "offset", value: String(offset)),
+                    URLQueryItem(name: mirror.limitKey, value: String(Self.pageSize))]]
+                if let status { attempts[0].append(URLQueryItem(name: "status", value: String(status))) }
+                if mirror == .catboy {
+                    attempts.append([URLQueryItem(name: "q", value: query), URLQueryItem(name: "query", value: query),
+                                     URLQueryItem(name: "mode", value: "0"), URLQueryItem(name: "offset", value: String(offset)),
+                                     URLQueryItem(name: "limit", value: String(Self.pageSize)),
+                                     URLQueryItem(name: "amount", value: String(Self.pageSize))])
+                    attempts.append([URLQueryItem(name: "q", value: query), URLQueryItem(name: "offset", value: String(offset)),
+                                     URLQueryItem(name: "limit", value: String(Self.pageSize))])
+                }
+                var page: [BeatmapSet]?
+                var lastError = "no response"
+                for items in attempts {
+                    var components = URLComponents(string: mirror.searchURL)!
+                    components.queryItems = items
+                    var request = URLRequest(url: components.url!)
+                    request.setValue("Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) osu-droid-relax-ios", forHTTPHeaderField: "User-Agent")
+                    request.setValue("application/json", forHTTPHeaderField: "Accept")
+                    request.timeoutInterval = 20
+                    do {
+                        let (data, response) = try await URLSession.shared.data(for: request)
+                        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+                        guard code == 200 else {
+                            lastError = "\(mirror.rawValue) answered HTTP \(code): " + String(decoding: data.prefix(120), as: UTF8.self)
+                            continue
+                        }
+                        page = try BeatmapSet.parsePage(data)
+                        break
+                    } catch {
+                        lastError = "\(mirror.rawValue): \(error.localizedDescription)"
+                    }
+                }
+                guard let page else { throw NSError(domain: "mirror", code: 1, userInfo: [NSLocalizedDescriptionKey: lastError]) }
                 guard let self, requested == self.generation else { return }
-                self.reachedEnd = page.count < Self.pageSize
+                self.reachedEnd = page.count < Self.pageSize / 2
                 let known = Set(self.sets.map(\.id))
                 self.sets += page.filter { !known.contains($0.id) }
                 self.finishLoading(self.sets.isEmpty ? "No beatmaps found." : nil)
                 self.collection.reloadData()
             } catch {
                 guard let self, requested == self.generation else { return }
-                self.finishLoading(self.sets.isEmpty ? "Search failed: \(error.localizedDescription)\nPress search to retry." : nil)
+                self.finishLoading(self.sets.isEmpty ? "Search failed: \(error.localizedDescription)\nPress search to retry, or switch mirror." : nil)
             }
         }
     }
@@ -326,15 +396,33 @@ final class BeatmapDownloaderController: UIViewController, UICollectionViewDataS
         if indexPath.item >= sets.count - 6 { loadPage() }
     }
 
-    private func togglePreview(_ set: BeatmapSet) {
+    private var previewEnd: NSObjectProtocol?
+
+    private func stopPreview() {
         preview?.pause()
+        preview = nil
+        previewID = nil
+        if let previewEnd { NotificationCenter.default.removeObserver(previewEnd) }
+        previewEnd = nil
+        MusicPlayer.shared.resumeIfSuspended()
+    }
+
+    private func togglePreview(_ set: BeatmapSet) {
         if previewID == set.id {
-            previewID = nil
+            stopPreview()
         } else if let id = set.beatmaps.first?.id,
                   let url = Mirror.current.previewURL(id) {
-            preview = AVPlayer(url: url)
+            preview?.pause()
+            if let previewEnd { NotificationCenter.default.removeObserver(previewEnd) }
+            MusicPlayer.shared.suspend()
+            let item = AVPlayerItem(url: url)
+            preview = AVPlayer(playerItem: item)
             preview?.play()
             previewID = set.id
+            previewEnd = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
+                self?.stopPreview()
+                self?.collection.reloadData()
+            }
         }
         collection.reloadData()
     }
@@ -351,7 +439,10 @@ final class BeatmapDownloaderController: UIViewController, UICollectionViewDataS
         Task { @MainActor [weak self] in
             var failure: String?
             do {
-                let (temporary, response) = try await URLSession.shared.download(from: url)
+                var request = URLRequest(url: url)
+                request.setValue("Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) osu-droid-relax-ios", forHTTPHeaderField: "User-Agent")
+                request.timeoutInterval = 60
+                let (temporary, response) = try await URLSession.shared.download(for: request)
                 guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
                 // Unzip away from the main thread so the screen stays responsive.
                 try await Task.detached {

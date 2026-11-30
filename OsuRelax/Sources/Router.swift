@@ -6,6 +6,8 @@ final class Router {
     static let shared = Router()
     weak var host: GameViewController?
     var sceneSize = CGSize(width: 1280, height: 720)
+    /// Left/right safe-area inset (notch, rounded corners) in scene units.
+    var safeInset: CGFloat = 0
 
     private var skView: SKView? { host?.skView }
 

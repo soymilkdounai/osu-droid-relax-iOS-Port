@@ -84,6 +84,19 @@ final class MusicPlayer: NSObject, AVAudioPlayerDelegate {
         player = nil
     }
 
+    private var suspended = false
+
+    /// Pauses the background song while something else (a download preview) plays.
+    func suspend() {
+        if player?.isPlaying == true { player?.pause(); suspended = true }
+    }
+
+    func resumeIfSuspended() {
+        guard suspended else { return }
+        suspended = false
+        if !userStopped { player?.play() }
+    }
+
     func applyVolume() { player?.volume = Settings.shared.musicVolume }
 
     func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {

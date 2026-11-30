@@ -45,9 +45,18 @@ final class MainMenuScene: SKScene {
         applyTextures()
         addDownloadTab()
         addMusicControls()
+        addProfilePanel()
+        addCredit()
         Sounds.shared.preload(["menuhit", "welcome", "welcome_piano", "seeya"])
 
         MusicPlayer.shared.onChange = { [weak self] in self?.musicChanged() }
+        observer = NotificationCenter.default.addObserver(forName: .libraryChanged, object: nil, queue: .main) { [weak self] _ in
+            guard let self, self.introDone else { return }
+            self.removeAction(forKey: "rescan")
+            self.run(.sequence([.wait(forDuration: 0.6), .run { [weak self] in
+                Library.reload { self?.startMusic() }
+            }]), withKey: "rescan")
+        }
         if playIntro {
             runIntro()
         } else {
@@ -56,8 +65,11 @@ final class MainMenuScene: SKScene {
         }
     }
 
+    private var observer: NSObjectProtocol?
+
     override func willMove(from view: SKView) {
         if MusicPlayer.shared.onChange != nil { MusicPlayer.shared.onChange = nil }
+        if let observer { NotificationCenter.default.removeObserver(observer) }
     }
 
     private func fill(_ sprite: SKSpriteNode) {
@@ -78,14 +90,12 @@ final class MainMenuScene: SKScene {
         let ws = min(1.6, size.width * 0.5 / welcome.size.width)
         welcome.position = .zero
         welcome.alpha = 0
-        welcome.setScale(ws * 1.25)
-        welcome.yScale = ws * 0.1
+        welcome.setScale(ws * 0.7)
         cover.addChild(welcome)
         Sounds.shared.play("welcome")
         welcome.run(.sequence([
-            .group([.fadeIn(withDuration: 0.9),
-                    .scaleX(to: ws, duration: 0.9), .scaleY(to: ws, duration: 0.9)]),
-            .wait(forDuration: 1.7),
+            .group([.fadeIn(withDuration: 1.0), .scale(to: ws, duration: 2.0)]),
+            .wait(forDuration: 0.6),
             .fadeOut(withDuration: 0.5)]))
         cover.run(.sequence([.wait(forDuration: 3.1), .fadeOut(withDuration: 0.7), .removeFromParent()])) { [weak self] in
             self?.introDone = true
@@ -159,12 +169,67 @@ final class MainMenuScene: SKScene {
         zip(buttons, names).forEach { $0.texture = Assets.texture($1) }
     }
 
+    private func addCredit() {
+        let credit = SKLabelNode(fontNamed: "HelveticaNeue")
+        credit.text = "osudroid!relax iOS port v1 (tested on iPad) by @soymilksekai on TikTok, original apk by PayToUse on GitHub"
+        credit.fontSize = 16
+        credit.fontColor = UIColor(white: 1, alpha: 0.7)
+        credit.horizontalAlignmentMode = .left
+        credit.verticalAlignmentMode = .bottom
+        credit.position = CGPoint(x: 14 + Router.shared.safeInset, y: 10)
+        credit.zPosition = 20
+        addChild(credit)
+    }
+
+    /// Top-left profile card like the Android one: icon, name, performance and accuracy from local plays.
+    private func addProfilePanel() {
+        let stats = Profile.stats()
+        let inset = Router.shared.safeInset
+        let height: CGFloat = 112
+        let panel = SKShapeNode(rect: CGRect(x: 0, y: -height, width: 380, height: height), cornerRadius: 10)
+        panel.fillColor = UIColor(white: 0, alpha: 0.55)
+        panel.strokeColor = UIColor(white: 1, alpha: 0.2)
+        panel.position = CGPoint(x: 10 + inset, y: size.height - 10)
+        panel.zPosition = 20
+        panel.name = "profile"
+        addChild(panel)
+
+        let iconSize: CGFloat = 92
+        let texture: SKTexture
+        if let image = Profile.icon {
+            texture = SKTexture(image: image)
+        } else {
+            let config = UIImage.SymbolConfiguration(pointSize: 80, weight: .regular)
+            let symbol = UIImage(systemName: "person.crop.square.fill", withConfiguration: config)?
+                .withTintColor(UIColor(white: 0.85, alpha: 1), renderingMode: .alwaysOriginal) ?? UIImage()
+            texture = SKTexture(image: symbol)
+        }
+        let icon = SKSpriteNode(texture: texture, size: CGSize(width: iconSize, height: iconSize))
+        icon.position = CGPoint(x: 10 + iconSize / 2, y: -height / 2)
+        icon.name = "profile"
+        panel.addChild(icon)
+
+        func label(_ text: String, size: CGFloat, y: CGFloat, bold: Bool = false) {
+            let l = SKLabelNode(fontNamed: bold ? "HelveticaNeue-Bold" : "HelveticaNeue")
+            l.text = text
+            l.fontSize = size
+            l.horizontalAlignmentMode = .left
+            l.verticalAlignmentMode = .center
+            l.position = CGPoint(x: iconSize + 24, y: y)
+            l.name = "profile"
+            panel.addChild(l)
+        }
+        label(String(Profile.name.prefix(22)), size: 28, y: -26, bold: true)
+        label(String(format: "Performance: %.0fpp", stats.pp), size: 20, y: -58)
+        label(String(format: "Accuracy: %.2f%%", stats.accuracy * 100), size: 20, y: -84)
+    }
+
     private func addDownloadTab() {
         let tab = SKShapeNode(rectOf: CGSize(width: 90, height: 280), cornerRadius: 14)
         tab.name = "downloader"
         tab.fillColor = UIColor(white: 0.1, alpha: 0.6)
         tab.strokeColor = UIColor(white: 1, alpha: 0.25)
-        tab.position = CGPoint(x: size.width - 31, y: size.height / 2)
+        tab.position = CGPoint(x: size.width - 31 - Router.shared.safeInset, y: size.height / 2)
         tab.zPosition = 20
         let label = SKLabelNode(text: "\u{2913}  Download Beatmaps")
         label.fontName = "HelveticaNeue"
@@ -177,7 +242,7 @@ final class MainMenuScene: SKScene {
     }
 
     private func addMusicControls() {
-        var x = size.width - 190
+        var x = size.width - 190 - Router.shared.safeInset
         for name in ["music_prev", "music_play", "music_pause", "music_stop", "music_next"] {
             let b = Assets.sprite(name)
             b.name = name
@@ -194,7 +259,7 @@ final class MainMenuScene: SKScene {
         nowPlaying.horizontalAlignmentMode = .right
         nowPlaying.verticalAlignmentMode = .center
         nowPlaying.numberOfLines = 1
-        nowPlaying.position = CGPoint(x: size.width - 20, y: size.height - 90)
+        nowPlaying.position = CGPoint(x: size.width - 20 - Router.shared.safeInset, y: size.height - 90)
         nowPlaying.zPosition = 21
         addChild(nowPlaying)
     }
@@ -205,6 +270,11 @@ final class MainMenuScene: SKScene {
         guard introDone, showsMenu, let p = touches.first?.location(in: self) else { return }
         idle = 0
         let tapped = nodes(at: p).compactMap(\.name)
+        if tapped.contains("profile") {
+            Sounds.shared.play("menuhit")
+            Router.shared.showSettings()
+            return
+        }
         if tapped.contains("downloader") {
             Sounds.shared.play("menuhit")
             Router.shared.showDownloader()
@@ -226,7 +296,7 @@ final class MainMenuScene: SKScene {
             case (0, false): secondMenu = true; applyTextures()
             case (0, true): Router.shared.showSongSelect()
             case (1, false): Router.shared.showSettings()
-            case (1, true): Router.shared.alert("Online multiplayer needs the v4rx.me server to approve an iOS client, so it isn't available yet.")
+            case (1, true): Router.shared.alert("sorry bro, online multiplayer needs the v4rx.me to approve an ios client (which i dont plan on getting), so probably it wont ever be here")
             case (2, false): exitApp()
             default: secondMenu = false; applyTextures()
             }

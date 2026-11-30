@@ -14,21 +14,68 @@ enum Skin {
         return names.filter { !$0.hasPrefix(".") }.sorted()
     }
 
-    /// Folder of the active skin (handles archives that wrap everything in one extra folder).
+    private static var activeCache: (name: String, url: URL?)?
+
+    /// Folder of the active skin. Archives often wrap everything in extra folders, and skin.ini may be spelled in any case.
     static var activeURL: URL? {
         let name = Settings.shared.string("skinPath")
         guard !name.isEmpty else { return nil }
+        if let activeCache, activeCache.name == name { return activeCache.url }
         let top = directory.appendingPathComponent(name, isDirectory: true)
+        var result: URL?
+        if FileManager.default.fileExists(atPath: top.path) {
+            result = findRoot(top, depth: 0) ?? top
+        }
+        activeCache = (name, result)
+        return result
+    }
+
+    private static func findRoot(_ folder: URL, depth: Int) -> URL? {
         let fm = FileManager.default
-        guard fm.fileExists(atPath: top.path) else { return nil }
-        if fm.fileExists(atPath: top.appendingPathComponent("skin.ini").path) { return top }
-        let inner = (try? fm.contentsOfDirectory(at: top, includingPropertiesForKeys: nil)) ?? []
-        return inner.first { fm.fileExists(atPath: $0.appendingPathComponent("skin.ini").path) } ?? top
+        let items = (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isDirectoryKey])) ?? []
+        if items.contains(where: { $0.lastPathComponent.lowercased() == "skin.ini" }) { return folder }
+        guard depth < 3 else { return nil }
+        for item in items where (try? item.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+            if item.lastPathComponent == "__MACOSX" { continue }
+            if let found = findRoot(item, depth: depth + 1) { return found }
+        }
+        return nil
+    }
+
+    /// Every file under `folder`, keyed by lower-cased relative path with "/" separators, so lookups ignore case.
+    private static var indexes: [String: [String: URL]] = [:]
+
+    static func index(of folder: URL) -> [String: URL] {
+        if let known = indexes[folder.path] { return known }
+        var result: [String: URL] = [:]
+        let base = folder.standardizedFileURL.path + "/"
+        if let walker = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: nil) {
+            for case let url as URL in walker {
+                let path = url.standardizedFileURL.path
+                guard path.hasPrefix(base) else { continue }
+                result[String(path.dropFirst(base.count)).lowercased()] = url
+            }
+        }
+        indexes[folder.path] = result
+        return result
+    }
+
+    /// Finds `name` plus one of the extensions, ignoring case and a leading "./" or backslashes.
+    static func find(_ name: String, extensions: [String], in folder: URL) -> URL? {
+        let table = index(of: folder)
+        let clean = name.replacingOccurrences(of: "\\", with: "/").lowercased()
+        for ext in extensions {
+            if let url = table[clean + ext] { return url }
+        }
+        return nil
     }
 
     static func importArchive(_ archive: URL) throws -> String {
         let name = archive.deletingPathExtension().lastPathComponent
-        try Zip.extract(archive, to: directory.appendingPathComponent(name, isDirectory: true))
+        let target = directory.appendingPathComponent(name, isDirectory: true)
+        try? FileManager.default.removeItem(at: target)   // re-importing replaces the old copy
+        try Zip.extract(archive, to: target, lenient: true)
+        invalidate()
         return name
     }
 
@@ -53,13 +100,18 @@ enum Skin {
         let name = Settings.shared.string("skinPath")
         if let cached, cached.name == name { return cached.config }
         var config = Config()
-        if let url = activeURL?.appendingPathComponent("skin.ini"),
-           let text = (try? String(contentsOf: url, encoding: .utf8)) ?? (try? String(contentsOf: url, encoding: .isoLatin1)) {
-            for raw in text.components(separatedBy: .newlines) {
+        if let root = activeURL, let url = find("skin", extensions: [".ini"], in: root),
+           let data = try? Data(contentsOf: url),
+           let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .utf16)
+                ?? String(data: data, encoding: .isoLatin1) {
+            for raw in text.replacingOccurrences(of: "\u{FEFF}", with: "").components(separatedBy: .newlines) {
                 let line = raw.trimmingCharacters(in: .whitespaces)
+                if line.hasPrefix("//") { continue }
                 guard let colon = line.firstIndex(of: ":") else { continue }
                 let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
-                let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                var value = String(line[line.index(after: colon)...])
+                if let comment = value.range(of: "//") { value = String(value[..<comment.lowerBound]) }
+                value = value.trimmingCharacters(in: .whitespaces)
                 if key.hasPrefix("combo"), let rgb = Optional(value.split(separator: ",").compactMap {
                     Double($0.trimmingCharacters(in: .whitespaces))
                 }), rgb.count >= 3 {
@@ -82,6 +134,8 @@ enum Skin {
 
     static func invalidate() {
         cached = nil
+        activeCache = nil
+        indexes.removeAll()
         Assets.resetCache()
         Sounds.shared.reset()
     }

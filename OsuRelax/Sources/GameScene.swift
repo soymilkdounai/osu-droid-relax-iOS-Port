@@ -76,6 +76,14 @@ final class GameScene: SKScene {
     private var backgroundNode: SKSpriteNode?
     private var haptics: UIImpactFeedbackGenerator?
 
+    private struct FollowPair {
+        let from: CGPoint, to: CGPoint, start: Double, duration: Double, count: Int
+        var dots: [SKSpriteNode] = []
+        var made = false
+    }
+    private var followPairs: [FollowPair] = []
+    private var followNext = 0
+
     init(size: CGSize, map: Beatmap, mods: Mods) {
         self.map = map
         self.mods = mods
@@ -323,6 +331,7 @@ final class GameScene: SKScene {
         lastNow = now
 
         spawn(now)
+        updateFollowPoints(now)
         processBreaks(now)
 
         if !inBreak, now > (map.objects.first?.time ?? 0) - 500 { health.drain(ms: dt) }
@@ -373,30 +382,131 @@ final class GameScene: SKScene {
         }
     }
 
+    // MARK: follow points
+
+    /// Dots between consecutive objects of the same combo (never after a new combo or a spinner), skipped when the
+    /// two objects touch. Timing follows the usual rule: each dot fades in 800 ms before the moment the player passes it.
+    private func buildFollowPairs() {
+        let objects = map.objects
+        guard objects.count > 1 else { return }
+        let spacing = 32 * fieldScale
+        for i in 0..<(objects.count - 1) {
+            let a = objects[i], b = objects[i + 1]
+            if a.isSpinner || b.isSpinner || b.comboNumber == 1 { followPairs.append(FollowPair(from: .zero, to: .zero, start: 0, duration: 0, count: 0)); continue }
+            let from = converter(for: a)(a.endPosition), to = converter(for: b)(b.position)
+            let distance = hypot(to.x - from.x, to.y - from.y)
+            let lead = radius
+            let usable = distance - 2 * lead
+            let count = distance <= 2 * radius ? 0 : Int(usable / spacing)
+            followPairs.append(FollowPair(from: from, to: to, start: a.endTime, duration: max(1, b.time - a.endTime), count: max(0, count)))
+        }
+    }
+
+    private func updateFollowPoints(_ now: Double) {
+        if followPairs.isEmpty && followNext == 0 { buildFollowPairs(); if followPairs.isEmpty { followNext = Int.max; return } }
+        // Create pairs whose first dot is about to appear.
+        while followNext < followPairs.count, followPairs[followNext].start - 800 <= now {
+            var pair = followPairs[followNext]
+            if pair.count > 0 {
+                let dx = pair.to.x - pair.from.x, dy = pair.to.y - pair.from.y
+                let distance = hypot(dx, dy)
+                let ux = dx / distance, uy = dy / distance
+                let spacing = 32 * fieldScale
+                let lead = radius + (distance - 2 * radius - CGFloat(pair.count - 1) * spacing) / 2
+                for k in 0..<pair.count {
+                    let dot = Assets.sprite("followpoint")
+                    let d = lead + CGFloat(k) * spacing
+                    dot.position = CGPoint(x: pair.from.x + ux * d, y: pair.from.y + uy * d)
+                    dot.zRotation = atan2(dy, dx)
+                    dot.zPosition = 50
+                    dot.alpha = 0
+                    addChild(dot)
+                    pair.dots.append(dot)
+                }
+            }
+            pair.made = true
+            followPairs[followNext] = pair
+            followNext += 1
+        }
+        // Update live pairs (the few most recent ones).
+        var i = max(0, followNext - 12)
+        while i < followNext {
+            let pair = followPairs[i]
+            if pair.made, !pair.dots.isEmpty {
+                var alive = false
+                for (k, dot) in pair.dots.enumerated() {
+                    let fraction = Double(k + 1) / Double(pair.count + 1)
+                    let out = pair.start + fraction * pair.duration
+                    let t = now - (out - 800)
+                    if now > out + 200 { dot.alpha = 0; continue }
+                    alive = true
+                    dot.alpha = CGFloat(t < 0 ? 0 : t < 400 ? t / 400 : now < out ? 1 : 1 - (now - out) / 200)
+                }
+                if !alive { pair.dots.forEach { $0.removeFromParent() }; followPairs[i].dots = [] }
+            }
+            i += 1
+        }
+    }
+
     // MARK: breaks
 
+    private var arrowNodes: [SKSpriteNode] = []
+    private var breakIconShown = false
+
     private func processBreaks(_ now: Double) {
-        while breakIndex < map.breaks.count, now > map.breaks[breakIndex].end { breakIndex += 1; inBreak = false }
+        while breakIndex < map.breaks.count, now > map.breaks[breakIndex].end {
+            breakIndex += 1; inBreak = false; breakIconShown = false
+            hideArrows()
+            backgroundNode?.alpha = 1 - cfg.dim
+        }
         guard breakIndex < map.breaks.count else { return }
         let b = map.breaks[breakIndex]
-        let inside = now >= b.start && now <= b.end
-        if inside, !inBreak {
-            inBreak = true
-            backgroundNode?.run(.fadeAlpha(to: min(1, (1 - cfg.dim) + 0.25), duration: 0.5))
-            if b.end - b.start > 2000 {
-                let pass = health.value >= 0.5
-                let icon = Assets.sprite(pass ? "section-pass" : "section-fail")
-                icon.position = CGPoint(x: size.width / 2, y: size.height / 2)
-                icon.zPosition = 400
-                icon.alpha = 0
-                addChild(icon)
-                icon.run(.sequence([.fadeIn(withDuration: 0.3), .wait(forDuration: 1.4), .fadeOut(withDuration: 0.3), .removeFromParent()]))
-                Sounds.shared.play(pass ? "sectionpass" : "sectionfail")
-            }
-        } else if !inside, inBreak {
-            inBreak = false
-            backgroundNode?.run(.fadeAlpha(to: 1 - cfg.dim, duration: 0.5))
+        guard now >= b.start, now <= b.end else { return }
+        inBreak = true
+        let length = b.end - b.start
+        let base = 1 - cfg.dim
+        let bright = min(1, base + 0.3)
+        // Brighten when the break starts, then ease back to the set brightness before play resumes.
+        let fadeIn = min(500, length / 3), fadeOut = min(1000, length / 2)
+        var level: CGFloat
+        if now < b.start + fadeIn { level = CGFloat((now - b.start) / max(1, fadeIn)) }
+        else if now > b.end - fadeOut { level = CGFloat((b.end - now) / max(1, fadeOut)) }
+        else { level = 1 }
+        level = max(0, min(1, level))
+        backgroundNode?.alpha = base + (bright - base) * level
+
+        if length > 2000, !breakIconShown, now >= b.start + length / 2 {
+            breakIconShown = true
+            let pass = health.value >= 0.5
+            let icon = Assets.sprite(pass ? "section-pass" : "section-fail")
+            icon.position = CGPoint(x: size.width / 2, y: size.height / 2)
+            icon.zPosition = 400
+            icon.alpha = 0
+            addChild(icon)
+            icon.run(.sequence([.fadeIn(withDuration: 0.3), .wait(forDuration: 1.0), .fadeOut(withDuration: 0.3), .removeFromParent()]))
+            Sounds.shared.play(pass ? "sectionpass" : "sectionfail")
         }
+        // Warning arrows flash during the last second so the player knows play is about to resume.
+        if length >= 1500, now >= b.end - 1000 {
+            if arrowNodes.isEmpty {
+                for side in [-1, 1] {
+                    let arrow = Assets.sprite("play-warningarrow")
+                    arrow.xScale = CGFloat(side) * abs(arrow.xScale)
+                    arrow.position = CGPoint(x: size.width / 2 + CGFloat(side) * size.width * 0.3, y: size.height / 2)
+                    arrow.zPosition = 350
+                    arrow.alpha = 0
+                    addChild(arrow)
+                    arrowNodes.append(arrow)
+                }
+            }
+            let phase = Int((now - (b.end - 1000)) / 125) % 2
+            for arrow in arrowNodes { arrow.alpha = phase == 0 ? 1 : 0.25 }
+        }
+    }
+
+    private func hideArrows() {
+        arrowNodes.forEach { $0.removeFromParent() }
+        arrowNodes.removeAll()
     }
 
     // MARK: cursor
@@ -882,7 +992,9 @@ final class GameScene: SKScene {
             data.newBest = ScoreStore.add(ScoreRecord(
                 map: key, score: data.score, accuracy: data.accuracy, maxCombo: data.maxCombo, mark: data.mark,
                 mods: mods, date: Date().timeIntervalSince1970,
-                n300: data.n300, n100: data.n100, n50: data.n50, misses: data.misses))
+                n300: data.n300, n100: data.n100, n50: data.n50, misses: data.misses,
+                stars: Library.sets.first { $0.folder == map.folder.lastPathComponent }?
+                    .diffs.first { $0.file == map.url.lastPathComponent }?.stars))
         }
         Router.shared.showResults(data)
     }

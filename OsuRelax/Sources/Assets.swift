@@ -39,10 +39,7 @@ enum Assets {
     private static func lookupCustom(_ name: String) -> URL? {
         let folders = [beatmapFolder, Skin.activeURL].compactMap { $0 }
         for folder in folders {
-            for suffix in ["@2x.png", ".png"] {
-                let url = folder.appendingPathComponent(name + suffix)
-                if FileManager.default.fileExists(atPath: url.path) { return url }
-            }
+            if let url = Skin.find(name, extensions: ["@2x.png", ".png", "@2x.jpg", ".jpg"], in: folder) { return url }
         }
         return nil
     }

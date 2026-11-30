@@ -78,9 +78,9 @@ struct GameSettings {
         comboAnim = s.bool("animateComboText")
         lighting = s.bool("hitlighting")
         palmRejection = s.bool("palmRejection")
-        vibrateCircle = s.bool("vibrationCircle")
-        vibrateSlider = s.bool("vibrationSlider")
-        vibrateSpinner = s.bool("vibrationSpinner")
+        vibrateCircle = false   // iOS has no vibration support in this port
+        vibrateSlider = false
+        vibrateSpinner = false
         vibrateIntensity = CGFloat(max(1, s.int("seekBarVibrateIntensity"))) / 255
         offset = Double(s.int("offset"))
         sounds = s.bool("beatmapSounds")

@@ -8,8 +8,12 @@ struct DiffInfo: Codable {
     var bpm: Double
     var length: Double
     var circles: Int, sliders: Int, spinners: Int
-    var stars: Double
+    var stars: Double            // osu!standard rating (mirror value when known, otherwise our estimate)
+    var droidStars: Double?      // osu!droid-scale estimate
     var estimated: Bool
+
+    /// Rating shown in the UI according to the "Star rating" option.
+    var shown: Double { Settings.shared.string("starMode") == "droid" ? (droidStars ?? stars) : stars }
     var audio: String
     var background: String?
     var previewTime: Double
@@ -38,7 +42,7 @@ struct SetInfo: Codable {
     func audioURL(_ diff: DiffInfo) -> URL { url.appendingPathComponent(diff.audio) }
     func backgroundURL(_ diff: DiffInfo) -> URL? { diff.background.map { url.appendingPathComponent($0) } }
 
-    var maxStars: Double { diffs.map(\.stars).max() ?? 0 }
+    var maxStars: Double { diffs.map(\.shown).max() ?? 0 }
 
     // Per-set options
     var isFavorite: Bool {
@@ -54,6 +58,10 @@ struct SetInfo: Codable {
         get { UserDefaults.standard.integer(forKey: "offset.\(folder)") }
         nonmutating set { UserDefaults.standard.set(newValue, forKey: "offset.\(folder)") }
     }
+}
+
+extension Notification.Name {
+    static let libraryChanged = Notification.Name("OsuRelaxLibraryChanged")
 }
 
 enum Library {
@@ -101,6 +109,15 @@ enum Library {
     static func importArchive(_ archive: URL) throws {
         let folder = songs.appendingPathComponent(archive.deletingPathExtension().lastPathComponent, isDirectory: true)
         try Zip.extract(archive, to: folder)
+        markChanged()
+    }
+
+    /// Forces the next ensureLoaded to rescan, and tells open screens to refresh.
+    static func markChanged() {
+        DispatchQueue.main.async {
+            loaded = false
+            NotificationCenter.default.post(name: .libraryChanged, object: nil)
+        }
     }
 
     static func delete(_ set: SetInfo) {
@@ -113,6 +130,7 @@ enum Library {
     static func writeStars(folder: String, stars: [String: Double]) {
         let file = songs.appendingPathComponent(folder).appendingPathComponent("odrx-meta.json")
         try? JSONEncoder().encode(stars).write(to: file)
+        markChanged()
     }
 
     private static func scan() -> [SetInfo] {
@@ -136,7 +154,7 @@ enum Library {
             for file in files {
                 let url = folder.appendingPathComponent(file)
                 let modified = ((try? fm.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-                if let old = cached[name]?.diffs.first(where: { $0.file == file && $0.modified == modified }) {
+                if let old = cached[name]?.diffs.first(where: { $0.file == file && $0.modified == modified && $0.droidStars != nil }) {
                     diffs.append(old)
                     continue
                 }
@@ -148,11 +166,11 @@ enum Library {
                     bpm: map.bpm.rounded(), length: map.length,
                     circles: map.objects.filter { !$0.isSlider && !$0.isSpinner }.count,
                     sliders: map.objects.filter(\.isSlider).count, spinners: map.objects.filter(\.isSpinner).count,
-                    stars: known ?? map.estimatedStars(), estimated: known == nil,
+                    stars: known ?? map.estimatedStars(), droidStars: map.estimatedStars(droid: true), estimated: known == nil,
                     audio: map.audioFile, background: map.background, previewTime: map.previewTime, modified: modified))
             }
             guard !diffs.isEmpty else { continue }
-            diffs.sort { $0.stars < $1.stars }
+            diffs.sort { $0.shown < $1.shown }
             let created = ((try? folder.resourceValues(forKeys: [.creationDateKey]))?.creationDate ?? Date()).timeIntervalSince1970
             if let meta {
                 result.append(SetInfo(folder: name, title: meta.title, artist: meta.artist,
@@ -177,7 +195,8 @@ enum Zip {
 
     private static let maxEntrySize = 600 * 1024 * 1024
 
-    static func extract(_ archive: URL, to folder: URL) throws {
+    static func extract(_ archive: URL, to folder: URL, lenient: Bool = false) throws {
+        var extracted = 0
         let data = [UInt8](try Data(contentsOf: archive))
         func u16(_ o: Int) throws -> Int {
             guard o >= 0, o + 2 <= data.count else { throw Failure() }
@@ -203,17 +222,24 @@ enum Zip {
             let local = try u32(offset + 42)
             guard offset + 46 + nameLength <= data.count else { throw Failure() }
             let nameBytes = data[(offset + 46)..<(offset + 46 + nameLength)]
-            let name = String(bytes: nameBytes, encoding: .utf8)
-                ?? String(bytes: nameBytes, encoding: .isoLatin1) ?? ""
+            // Skins made on Windows often use backslashes in entry names.
+            let name = (String(bytes: nameBytes, encoding: .utf8)
+                ?? String(bytes: nameBytes, encoding: .isoLatin1) ?? "").replacingOccurrences(of: "\\", with: "/")
             offset += 46 + skip
-            if name.isEmpty || name.hasSuffix("/") { continue }
+            if name.isEmpty || name.hasSuffix("/") || name.hasPrefix("__MACOSX/") || name.contains("/.DS_Store") { continue }
 
             // Reject entries that would escape the destination folder.
             let target = folder.appendingPathComponent(name).standardizedFileURL
-            guard target.path.hasPrefix(root), size <= maxEntrySize else { throw Failure() }
+            guard target.path.hasPrefix(root), size <= maxEntrySize else {
+                if lenient { continue }
+                throw Failure()
+            }
 
             let start = try local + 30 + u16(local + 26) + u16(local + 28)
-            guard start + packed <= data.count else { throw Failure() }
+            guard start + packed <= data.count else {
+                if lenient { continue }
+                throw Failure()
+            }
             let input = Array(data[start..<(start + packed)])
             let output: [UInt8]
             if method == 0 {
@@ -221,13 +247,19 @@ enum Zip {
             } else if method == 8 {
                 var buffer = [UInt8](repeating: 0, count: size)
                 let written = size == 0 ? 0 : compression_decode_buffer(&buffer, size, input, input.count, nil, COMPRESSION_ZLIB)
-                guard written == size else { throw Failure() }
+                guard written == size else {
+                    if lenient { continue }
+                    throw Failure()
+                }
                 output = buffer
             } else {
+                if lenient { continue }
                 throw Failure()
             }
             try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
             try Data(output).write(to: target)
+            extracted += 1
         }
+        if lenient && extracted == 0 { throw Failure() }
     }
 }

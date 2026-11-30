@@ -72,9 +72,21 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
 
         MusicPlayer.shared.onChange = { [weak self] in self?.musicChanged() }
         Library.ensureLoaded { [weak self] in self?.loaded() }
+        observer = NotificationCenter.default.addObserver(forName: .libraryChanged, object: nil, queue: .main) { [weak self] _ in
+            // Several notifications can arrive for one download; rescan once shortly after the last.
+            self?.removeAction(forKey: "rescan")
+            self?.run(.sequence([.wait(forDuration: 0.6), .run {
+                Library.reload { self?.loaded() }
+            }]), withKey: "rescan")
+        }
     }
 
-    override func willMove(from view: SKView) { MusicPlayer.shared.onChange = nil }
+    private var observer: NSObjectProtocol?
+
+    override func willMove(from view: SKView) {
+        MusicPlayer.shared.onChange = nil
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+    }
 
     private func fit(_ sprite: SKSpriteNode) {
         guard let t = sprite.texture else { return }
@@ -220,7 +232,7 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
         for set in visible {
             rows.append(.set(set))
             if set.folder == selectedSet?.folder {
-                set.diffs.sorted { $0.stars < $1.stars }.forEach { rows.append(.diff(set, $0)) }
+                set.diffs.sorted { $0.shown < $1.shown }.forEach { rows.append(.diff(set, $0)) }
             }
         }
         rowNodes.values.forEach { $0.removeFromParent() }
@@ -294,7 +306,7 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
         infoLabels[2].text = String(format: "Length: %02d:%02d BPM: %.0f Combo: %d", length / 60, length % 60, d.bpm * rate, combo)
         infoLabels[3].text = "Circles: \(d.circles) Sliders: \(d.sliders) Spinners: \(d.spinners)"
         infoLabels[4].text = String(format: "AR: %.1f OD: %.1f CS: %.1f HP: %.1f Stars: %@%.2f",
-                                    preview.ar, preview.od, preview.cs, preview.hp, d.estimated ? "~" : "", d.stars)
+                                    preview.ar, preview.od, preview.cs, preview.hp, d.estimated || Settings.shared.string("starMode") == "droid" ? "~" : "", d.shown)
         updateScores()
     }
 
@@ -373,7 +385,7 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
             bg.alpha = set.folder == selectedSet?.folder ? 1 : 0.85
         case let .diff(_, diff):
             title = "\(diff.version) (\(selectedSet?.creator ?? ""))"
-            stars = diff.stars
+            stars = diff.shown
             let selected = diff.file == selectedDiff?.file
             if skinned {
                 bg.alpha = selected ? 1 : 0.7
@@ -564,7 +576,7 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
             if set.folder == selectedSet?.folder { scrollTarget = CGFloat(index) * pitch; return }
             let remembered = UserDefaults.standard.string(forKey: "diff.\(set.folder)")
             Sounds.shared.play("menuhit")
-            select(set, set.diffs.first { $0.file == remembered } ?? set.diffs.sorted { $0.stars < $1.stars }.first)
+            select(set, set.diffs.first { $0.file == remembered } ?? set.diffs.sorted { $0.shown < $1.shown }.first)
         case let .diff(set, diff):
             if diff.file == selectedDiff?.file { startPlay(); return }
             UserDefaults.standard.set(diff.file, forKey: "diff.\(set.folder)")
@@ -655,6 +667,16 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
             alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
             self?.host?.present(alert, animated: true)
         })
+        let droid = Settings.shared.string("starMode") == "droid"
+        sheet.addAction(UIAlertAction(title: "Star rating: \(droid ? "osu!droid" : "osu!standard") (tap to switch)", style: .default) { [weak self] _ in
+            let other = droid ? "standard" : "droid"
+            let pick = UIAlertController(title: "Star rating", message: "osu!standard uses the mirror's rating when available. osu!droid is an on-device estimate using osu!droid's circle size scale.", preferredStyle: .alert)
+            pick.addAction(UIAlertAction(title: "osu!standard", style: .default) { _ in Settings.shared.set("standard", "starMode"); self?.refreshStars() })
+            pick.addAction(UIAlertAction(title: "osu!droid", style: .default) { _ in Settings.shared.set("droid", "starMode"); self?.refreshStars() })
+            _ = other
+            pick.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+            self?.host?.present(pick, animated: true)
+        })
         sheet.addAction(UIAlertAction(title: "Delete beatmap", style: .destructive) { [weak self] _ in
             let confirm = UIAlertController(title: "Delete \(set.displayTitle())?", message: "This removes it from your device.", preferredStyle: .alert)
             confirm.addAction(UIAlertAction(title: "Delete", style: .destructive) { _ in
@@ -671,6 +693,11 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
         sheet.popoverPresentationController?.sourceView = host?.view
         sheet.popoverPresentationController?.sourceRect = CGRect(x: 260, y: (host?.view.bounds.height ?? 600) - 80, width: 1, height: 1)
         host?.present(sheet, animated: true)
+    }
+
+    private func refreshStars() {
+        reload()
+        if let s = selectedSet { select(s, selectedDiff, playMusic: false) }
     }
 
     private func importFile() {

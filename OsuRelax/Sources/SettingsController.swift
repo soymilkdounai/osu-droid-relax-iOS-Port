@@ -2,7 +2,7 @@ import UIKit
 import UniformTypeIdentifiers
 
 /// Offline settings from the Android options screen. Online and account settings are left out until the server allows an iOS client.
-final class SettingsController: UITableViewController, UIDocumentPickerDelegate {
+final class SettingsController: UITableViewController, UIDocumentPickerDelegate, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
     private enum Item {
         case toggle(String, String)                       // title, key
         case slider(String, String, Int, Int, String)     // title, key, min, max, unit
@@ -36,6 +36,11 @@ final class SettingsController: UITableViewController, UIDocumentPickerDelegate 
     private func build() {
         let skin = Settings.shared.string("skinPath")
         sections = [
+            ("Profile", [
+                .action("Name", Profile.name) { [weak self] in self?.editName() },
+                .action("Icon (cropped square)", Profile.icon == nil ? "None" : "Set") { [weak self] in self?.chooseIcon() },
+                .action("Remove icon", nil) { [weak self] in Profile.setIcon(nil); self?.build(); self?.tableView.reloadData() },
+                .info("Performance and accuracy come from your own plays on this device.")]),
             ("Audio", [
                 .slider("Music volume", "bgmvolume", 0, 100, "%"),
                 .slider("Effect volume", "soundvolume", 0, 100, "%"),
@@ -50,7 +55,7 @@ final class SettingsController: UITableViewController, UIDocumentPickerDelegate 
                 .toggle("Hide in-game UI", "hideInGameUI"),
                 .toggle("Show FPS", "fps"),
                 .toggle("Show hit statistics", "displayScoreStatistics"),
-                .toggle("Show first approach circle", "showfirstapproachcircle"),
+                .toggle("Show first approach circle while Hidden Mod is enabled", "showfirstapproachcircle"),
                 .toggle("Snaking in sliders", "snakingInSliders"),
                 .toggle("Snaking out sliders", "snakingOutSliders"),
                 .toggle("Animate follow circle", "animateFollowCircle"),
@@ -60,10 +65,7 @@ final class SettingsController: UITableViewController, UIDocumentPickerDelegate 
                 .toggle("Show cursor", "showcursor"),
                 .slider("Cursor size", "cursorSize", 25, 200, "%"),
                 .toggle("Palm rejection (Pencil ignores fingers)", "palmRejection"),
-                .toggle("Vibrate on circles", "vibrationCircle"),
-                .toggle("Vibrate on sliders", "vibrationSlider"),
-                .toggle("Vibrate on spinners", "vibrationSpinner"),
-                .slider("Vibration intensity", "seekBarVibrateIntensity", 1, 255, "")]),
+                ]),
             ("Combo colours", [
                 .toggle("Use custom combo colours", "useCustomColors"),
                 .color("Combo 1", "combo1"), .color("Combo 2", "combo2"),
@@ -116,6 +118,34 @@ final class SettingsController: UITableViewController, UIDocumentPickerDelegate 
         sheet.popoverPresentationController?.sourceRect = CGRect(x: view.bounds.midX, y: view.bounds.midY, width: 1, height: 1)
         present(sheet, animated: true)
     }
+
+    private func editName() {
+        let alert = UIAlertController(title: "Profile name", message: nil, preferredStyle: .alert)
+        alert.addTextField { $0.text = Profile.name; $0.autocorrectionType = .no }
+        alert.addAction(UIAlertAction(title: "Save", style: .default) { [weak self] _ in
+            Profile.name = alert.textFields?.first?.text ?? ""
+            self?.build(); self?.tableView.reloadData()
+        })
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        present(alert, animated: true)
+    }
+
+    private func chooseIcon() {
+        let picker = UIImagePickerController()
+        picker.sourceType = .photoLibrary
+        picker.allowsEditing = true       // gives the square crop screen
+        picker.delegate = self
+        present(picker, animated: true)
+    }
+
+    func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
+        let image = (info[.editedImage] ?? info[.originalImage]) as? UIImage
+        Profile.setIcon(image)
+        picker.dismiss(animated: true)
+        build(); tableView.reloadData()
+    }
+
+    func imagePickerControllerDidCancel(_ picker: UIImagePickerController) { picker.dismiss(animated: true) }
 
     private func importSkin() {
         let types = [UTType(filenameExtension: "osk") ?? .zip, .zip]
