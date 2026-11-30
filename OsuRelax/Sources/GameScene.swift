@@ -839,6 +839,7 @@ final class GameScene: SKScene {
         let dim = SKSpriteNode(color: .black, size: size)
         dim.alpha = 0.6
         dim.position = CGPoint(x: size.width / 2, y: size.height / 2)
+        dim.zPosition = 0
         overlay.addChild(dim)
         var items = canContinue ? ["pause-continue"] : []
         items += ["pause-retry", "pause-back"]
@@ -846,6 +847,7 @@ final class GameScene: SKScene {
         for (i, name) in items.enumerated() {
             let button = Assets.sprite(name)
             button.name = name
+            button.zPosition = 1
             button.position = CGPoint(x: size.width / 2, y: size.height / 2 + gap * (CGFloat(items.count - 1) / 2 - CGFloat(i)))
             overlay.addChild(button)
         }

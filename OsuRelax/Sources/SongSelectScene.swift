@@ -558,7 +558,7 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
     }
 
     private func showMods() {
-        let picker = ModPickerController()
+        let picker = ModsSheetController()
         picker.onChange = { [weak self] in self?.updateModsLabel(); self?.updateInfo() }
         picker.modalPresentationStyle = .formSheet
         host?.present(picker, animated: true)

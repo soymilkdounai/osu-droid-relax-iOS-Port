@@ -1,7 +1,7 @@
 import UIKit
 
 /// Mod selection sheet.
-final class ModPickerController: UIViewController {
+final class ModsSheetController: UIViewController {
     var onChange: () -> Void = {}
     private var mods = Mods.saved
     private var buttons: [ModKind: UIButton] = [:]
@@ -29,7 +29,7 @@ final class ModPickerController: UIViewController {
             for kind in chunk {
                 let b = UIButton(type: .system)
                 var config = UIButton.Configuration.plain()
-                config.image = Assets.texture(kind.icon).cgImage().map { UIImage(cgImage: $0, scale: 1, orientation: .up).withRenderingMode(.alwaysOriginal) }
+                config.image = UIImage(cgImage: Assets.texture(kind.icon).cgImage(), scale: 1, orientation: .up).withRenderingMode(.alwaysOriginal)
                 config.title = kind.title
                 config.imagePlacement = .top
                 config.baseForegroundColor = .white
