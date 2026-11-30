@@ -26,7 +26,8 @@ A port of the osu!droid relax client, made to support iOS devices.
 4. On your computer, open iTunes/Apple Devices and PlumeImpactor
 5. Connect the cable from your PC to your device
 6. in PlumeImpactor, log into your iCloud account (it's safe I promise again), and import the .ipa file you have downloaded. Then, install.
-7. play lol
+7. On your device, go into Settings > General > VPN & Device Management, and trust the Developer Certificate
+8. play lol
 
 ## Notice
 
