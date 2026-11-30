@@ -1,74 +1,100 @@
 import SpriteKit
 
-/// Visuals for one hit object, plus its judgement state.
+private func darkened(_ c: UIColor, _ f: CGFloat) -> UIColor {
+    var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+    c.getRed(&r, green: &g, blue: &b, alpha: &a)
+    return UIColor(red: r * f + 0.04, green: g * f + 0.04, blue: b * f + 0.04, alpha: 1)
+}
+
+struct SliderEvent {
+    enum Kind { case tick, repeatPoint, end }
+    var time: Double
+    var kind: Kind
+    var value: Int
+    var edge: Int
+    var progress: Double        // position along the path (0 = start, 1 = end)
+}
+
+/// Visuals and per-object state for one hit object.
 final class ObjectNode: SKNode {
     let object: HitObject
+    let preempt: Double
+    let scale: CGFloat
+    let hidden: Bool
+    let cfg: GameSettings
+    let convert: (CGPoint) -> CGPoint
+
     let head = SKNode()
     let approach = Assets.sprite("approachcircle")
-    var ball: SKSpriteNode?
-    var follow: SKSpriteNode?
+    var headPosition: CGPoint { head.position }
+
+    // Slider
+    private(set) var events: [SliderEvent] = []
+    private var path: SliderPath?
+    private var spans = 1
+    private var border: SKShapeNode?
+    private var track: SKShapeNode?
+    private var drawnRange: (Double, Double) = (-1, -1)
+    private var ball: SKSpriteNode?
+    private var follow: SKSpriteNode?
+    private var tickNodes: [Int: SKSpriteNode] = [:]
+    private var arrowNodes: [Int: SKSpriteNode] = [:]
+    private var followVisible = false
 
     var headJudged = false
-    var hits = 0, total = 0
+    /// Result of a manual tap on the head, waiting to be processed.
+    var pendingResult: Int?
+    var hits = 0
+    var total = 0
     var nextEvent = 0
-    var events: [(time: Double, value: Int)] = []
-    var tracking = false
+    var tracking = false { didSet { if tracking != oldValue { followChanged() } } }
+
+    // Spinner
+    private(set) var spinner: SpinnerView?
     var spin: CGFloat = 0
     var lastAngle: [ObjectIdentifier: CGFloat] = [:]
+    var bonusSpins = 0
 
-    init(object: HitObject, color: UIColor, scale: CGFloat, convert: (CGPoint) -> CGPoint) {
+    init(object: HitObject, color: UIColor, scale: CGFloat, preempt: Double, hidden: Bool, firstObject: Bool,
+         cfg: GameSettings, fieldHeight: CGFloat, convert: @escaping (CGPoint) -> CGPoint) {
         self.object = object
+        self.scale = scale
+        self.preempt = preempt
+        self.hidden = hidden
+        self.cfg = cfg
+        self.convert = convert
         super.init()
 
-        if case .spinner = object.kind {
-            let circle = Assets.sprite("spinner-circle")
-            circle.name = "spinner"
-            head.addChild(circle)
-            head.position = convert(CGPoint(x: 256, y: 192))
-            let fieldHeight = convert(.zero).y - convert(CGPoint(x: 0, y: 384)).y
-            head.setScale(min(1, fieldHeight / circle.size.height))
-            addChild(head)
+        if case let .spinner(end) = object.kind {
+            let view = SpinnerView(duration: end - object.time, fieldHeight: fieldHeight)
+            view.position = convert(CGPoint(x: 256, y: 192))
+            addChild(view)
+            spinner = view
+            head.position = view.position
             return
         }
 
         if case let .slider(path, spans, spanDuration, tickInterval) = object.kind {
+            self.path = path
+            self.spans = spans
             let line = CGMutablePath()
             line.addLines(between: path.points.map(convert))
-            for (width, stroke, z) in [(128 * scale, UIColor.white, -3.0), (116 * scale, UIColor(white: 0.08, alpha: 1), -2.0)] {
-                let shape = SKShapeNode(path: line)
+            let border = SKShapeNode(path: line)
+            let track = SKShapeNode(path: line)
+            for (shape, width, stroke) in [(border, 128 * scale, UIColor.white), (track, 116 * scale, darkened(color, 0.35))] {
                 shape.strokeColor = stroke
                 shape.lineWidth = width
                 shape.lineCap = .round
                 shape.lineJoin = .round
-                shape.zPosition = z * 0.001
-                addChild(shape)
             }
-            for span in 0..<spans {
-                let start = object.time + Double(span) * spanDuration
-                var t = tickInterval
-                var ticks: [(Double, Int)] = []
-                while tickInterval > 1, t < spanDuration - 10 {
-                    // Ticks on reversed spans are mirrored.
-                    ticks.append((start + (span % 2 == 0 ? t : spanDuration - t), 10))
-                    t += tickInterval
-                }
-                events += ticks.sorted { $0.0 < $1.0 }.map { (time: $0.0, value: $0.1) }
-                events.append((time: start + spanDuration, value: 30))
-            }
-            total = events.count + 1
-
-            let ball = Assets.sprite("sliderb0")
-            let follow = Assets.sprite("sliderfollowcircle")
-            ball.setScale(scale)
-            follow.size = CGSize(width: 256 * scale, height: 256 * scale)
-            ball.isHidden = true
-            follow.isHidden = true
-            ball.zPosition = 0.004
-            follow.zPosition = 0.003
-            addChild(follow)
-            addChild(ball)
-            self.ball = ball
-            self.follow = follow
+            border.zPosition = 0
+            track.zPosition = 0.0005
+            addChild(border)
+            addChild(track)
+            self.border = border
+            self.track = track
+            drawnRange = (0, 1)
+            buildEvents(path: path, spans: spans, spanDuration: spanDuration, tickInterval: tickInterval, color: color)
         }
 
         let circle = Assets.sprite("hitcircle")
@@ -76,36 +102,273 @@ final class ObjectNode: SKNode {
         circle.colorBlendFactor = 1
         head.addChild(circle)
         let overlay = Assets.sprite("hitcircleoverlay")
-        overlay.zPosition = 0.001
+        overlay.zPosition = 0.0001
         head.addChild(overlay)
-
-        let digits = String(object.comboNumber).map { Assets.sprite("default-\($0)") }
-        var x = -digits.reduce(0) { $0 + $1.size.width } / 2
-        for digit in digits {
-            digit.position.x = x + digit.size.width / 2
-            x += digit.size.width
-            digit.zPosition = 0.002
-            head.addChild(digit)
+        let digits = Assets.number(String(object.comboNumber), prefix: Skin.config.hitCirclePrefix)
+        digits.zPosition = 0.0002
+        if cfg.comboAnim {
+            digits.setScale(1.3)
+            digits.run(.scale(to: 1, duration: min(0.3, preempt / 3)))
         }
+        head.addChild(digits)
         head.position = convert(object.position)
         head.setScale(scale)
+        head.zPosition = 0.002
         addChild(head)
 
         approach.color = color
         approach.colorBlendFactor = 1
         approach.position = head.position
-        approach.zPosition = 0.005
+        approach.zPosition = 0.004
         approach.setScale(scale * 3)
+        if hidden && !(firstObject && cfg.firstApproach) { approach.isHidden = true }
         addChild(approach)
     }
 
     required init?(coder: NSCoder) { fatalError("not used") }
 
-    var endTime: Double {
-        switch object.kind {
-        case .circle: return object.time
-        case let .slider(_, spans, spanDuration, _): return object.time + Double(spans) * spanDuration
-        case let .spinner(end): return end
+    private func buildEvents(path: SliderPath, spans: Int, spanDuration: Double, tickInterval: Double, color: UIColor) {
+        for span in 0..<spans {
+            let start = object.time + Double(span) * spanDuration
+            var t = tickInterval
+            var spanEvents: [SliderEvent] = []
+            while tickInterval > 1, t < spanDuration - 10 {
+                let fraction = t / spanDuration
+                spanEvents.append(SliderEvent(time: start + t, kind: .tick, value: 10, edge: 0,
+                                              progress: span % 2 == 0 ? fraction : 1 - fraction))
+                t += tickInterval
+            }
+            events += spanEvents.sorted { $0.time < $1.time }
+            let last = span == spans - 1
+            let endTime = start + spanDuration
+            events.append(SliderEvent(time: last ? max(start, endTime - 36) : endTime,
+                                      kind: last ? .end : .repeatPoint, value: 30, edge: span + 1,
+                                      progress: span % 2 == 0 ? 1 : 0))
         }
+        total = events.count + 1
+
+        for (i, e) in events.enumerated() {
+            switch e.kind {
+            case .tick:
+                let tick = Assets.sprite("sliderscorepoint")
+                tick.position = convert(path.position(at: e.progress))
+                tick.setScale(scale)
+                tick.zPosition = 0.0015
+                addChild(tick)
+                tickNodes[i] = tick
+            case .repeatPoint:
+                let arrow = Assets.sprite("reversearrow")
+                let end = path.position(at: e.progress)
+                let inner = path.position(at: e.progress == 1 ? 0.97 : 0.03)
+                arrow.position = convert(end)
+                let a = convert(inner), b = arrow.position
+                arrow.zRotation = atan2(a.y - b.y, a.x - b.x)
+                arrow.setScale(scale)
+                arrow.zPosition = 0.0018
+                arrow.run(.repeatForever(.sequence([.scale(to: scale * 1.15, duration: 0.15), .scale(to: scale, duration: 0.15)])))
+                addChild(arrow)
+                arrowNodes[i] = arrow
+            case .end:
+                let endCircle = Assets.sprite("sliderendcircle")
+                endCircle.color = color
+                endCircle.colorBlendFactor = 1
+                endCircle.position = convert(path.position(at: e.progress))
+                endCircle.setScale(scale)
+                endCircle.zPosition = 0.001
+                let overlay = Assets.sprite("sliderendcircleoverlay")
+                overlay.zPosition = 0.0001
+                endCircle.addChild(overlay)
+                addChild(endCircle)
+            }
+        }
+
+        let frames = Assets.frames("sliderb")
+        let ball = SKSpriteNode(texture: frames.first ?? Assets.texture("sliderb0"), size: Assets.size("sliderb0"))
+        if frames.count > 1 { ball.run(.repeatForever(.animate(with: frames, timePerFrame: 0.05))) }
+        ball.setScale(scale)
+        ball.isHidden = true
+        ball.zPosition = 0.0035
+        addChild(ball)
+        self.ball = ball
+
+        let follow = Assets.sprite("sliderfollowcircle")
+        follow.size = CGSize(width: 256 * scale, height: 256 * scale)
+        follow.isHidden = true
+        follow.zPosition = 0.003
+        addChild(follow)
+        self.follow = follow
+    }
+
+    // MARK: per-frame
+
+    func refresh(now: Double) {
+        let t = now - (object.time - preempt)
+        let fadeIn = hidden ? preempt * 0.4 : min(400, preempt * 0.66)
+        alpha = CGFloat(min(1, max(0, t / fadeIn)))
+
+        if hidden, object.kind.isCircleLike {
+            let fadeOut = preempt * 0.3
+            let factor = t < fadeIn ? 1 : max(0, 1 - (t - fadeIn) / fadeOut)
+            head.alpha = CGFloat(factor)
+        }
+
+        let untilHit = object.time - now
+        approach.setScale(scale * (1 + 2 * CGFloat(max(0, untilHit) / preempt)))
+        if untilHit < 0 { approach.isHidden = true }
+
+        if let path, border != nil {
+            var from = 0.0, to = 1.0
+            if cfg.snakeIn {
+                to = min(1, max(0, t / (preempt * 0.5)))
+            }
+            if cfg.snakeOut, now >= object.time, case let .slider(_, spans, spanDuration, _) = object.kind {
+                let elapsed = min(now - object.time, Double(spans) * spanDuration)
+                let span = min(spans - 1, Int(elapsed / spanDuration))
+                if span == spans - 1 {
+                    var progress = elapsed / spanDuration - Double(span)
+                    if span % 2 == 1 { progress = 1 - progress }
+                    if span % 2 == 0 { from = progress } else { to = progress }
+                }
+            }
+            if abs(from - drawnRange.0) > 0.002 || abs(to - drawnRange.1) > 0.002 {
+                drawnRange = (from, to)
+                let shape = CGMutablePath()
+                let pts = path.points(from: from, to: to).map(convert)
+                if pts.count > 1 { shape.addLines(between: pts) }
+                border?.path = shape
+                track?.path = shape
+            }
+            if hidden, now > object.time {
+                let fade = CGFloat(max(0, 1 - (now - object.time) / max(1, object.endTime - object.time)))
+                border?.alpha = fade
+                track?.alpha = fade
+            }
+        }
+        spinner?.refresh(now: now, start: object.time, end: object.endTime)
+    }
+
+    func placeBall(at position: CGPoint) {
+        ball?.isHidden = false
+        ball?.position = position
+        follow?.position = position
+    }
+
+    private func followChanged() {
+        guard let follow else { return }
+        follow.removeAllActions()
+        if tracking {
+            follow.isHidden = false
+            if cfg.followAnim {
+                follow.setScale(0.5)
+                follow.alpha = 0.3
+                follow.run(.group([.scale(to: 1, duration: 0.15), .fadeIn(withDuration: 0.15)]))
+            } else {
+                follow.setScale(1)
+                follow.alpha = 1
+            }
+        } else if cfg.followAnim {
+            follow.run(.sequence([.group([.scale(to: 0.8, duration: 0.1), .fadeOut(withDuration: 0.1)]), .hide()]))
+        } else {
+            follow.isHidden = true
+        }
+    }
+
+    func headHit() {
+        head.run(.group([.scale(to: scale * 1.4, duration: 0.15), .fadeOut(withDuration: 0.15)]))
+        approach.isHidden = true
+    }
+
+    func headMissed() {
+        head.run(.fadeOut(withDuration: 0.1))
+        approach.isHidden = true
+    }
+
+    func eventHandled(_ index: Int, hit: Bool) {
+        for node in [tickNodes[index], arrowNodes[index]].compactMap({ $0 }) {
+            node.removeAllActions()
+            node.run(hit ? .group([.scale(to: scale * 1.4, duration: 0.1), .fadeOut(withDuration: 0.1)])
+                         : .fadeOut(withDuration: 0.15))
+        }
+    }
+
+    /// Plays the exit animation, then removes the node.
+    func finish(hit: Bool) {
+        let fade = SKAction.sequence([.fadeOut(withDuration: hit ? 0.2 : 0.12), .removeFromParent()])
+        if object.kind.isCircleOnly {
+            if hit { head.run(.scale(to: scale * 1.4, duration: 0.2)) }
+            approach.isHidden = true
+        }
+        followVisible = false
+        run(fade)
+    }
+}
+
+extension HitObject.Kind {
+    var isCircleOnly: Bool { if case .circle = self { return true }; return false }
+    var isCircleLike: Bool { if case .spinner = self { return false }; return true }
+}
+
+/// Spinner graphics: rotating disc, shrinking approach ring, progress meter and text.
+final class SpinnerView: SKNode {
+    private let disc = Assets.sprite("spinner-circle")
+    private let ring = Assets.sprite("spinner-approachcircle")
+    private let spinText = Assets.sprite("spinner-spin")
+    private let clearText = Assets.sprite("spinner-clear")
+    private let meterMask = SKSpriteNode(color: .white, size: .zero)
+    private let meter = Assets.sprite("spinner-metre")
+    private let unit: CGFloat
+
+    init(duration: Double, fieldHeight: CGFloat) {
+        unit = min(1, fieldHeight * 0.9 / max(1, Assets.size("spinner-circle").height))
+        super.init()
+        let background = Assets.sprite("spinner-background")
+        background.setScale(unit)
+        background.alpha = 0.6
+        background.zPosition = -0.001
+        addChild(background)
+
+        let crop = SKCropNode()
+        meterMask.anchorPoint = CGPoint(x: 0.5, y: 0)
+        meterMask.size = CGSize(width: meter.size.width, height: 0)
+        meterMask.position = CGPoint(x: 0, y: -meter.size.height / 2)
+        crop.maskNode = meterMask
+        crop.addChild(meter)
+        crop.setScale(unit)
+        crop.zPosition = 0
+        addChild(crop)
+
+        disc.setScale(unit)
+        disc.zPosition = 0.0005
+        addChild(disc)
+        ring.setScale(unit * 1.7)
+        ring.zPosition = 0.001
+        addChild(ring)
+
+        spinText.position = CGPoint(x: 0, y: -fieldHeight * 0.38)
+        spinText.setScale(unit)
+        spinText.zPosition = 0.002
+        addChild(spinText)
+        clearText.position = CGPoint(x: 0, y: fieldHeight * 0.3)
+        clearText.setScale(unit)
+        clearText.alpha = 0
+        clearText.zPosition = 0.002
+        addChild(clearText)
+    }
+
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    private(set) var progress: CGFloat = 0
+
+    func refresh(now: Double, start: Double, end: Double) {
+        let p = CGFloat(min(1, max(0, (now - start) / max(1, end - start))))
+        ring.setScale(unit * (1.7 * (1 - p) + 0.1))
+        alpha = CGFloat(min(1, max(0, (now - start + 300) / 300)))
+    }
+
+    func update(rotation delta: CGFloat, progress: CGFloat, cleared: Bool) {
+        disc.zRotation += delta
+        meterMask.size.height = meter.size.height * min(1, progress)
+        if delta != 0 { spinText.alpha = 0 }
+        clearText.alpha = cleared ? 1 : 0
     }
 }

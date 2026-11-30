@@ -2,180 +2,497 @@ import UIKit
 import SpriteKit
 import AVFoundation
 
-/// Gameplay with Relax always on: no tapping, just aim.
+struct ResultData {
+    var map: Beatmap
+    var mods: Mods
+    var score: Int
+    var accuracy: Double
+    var maxCombo: Int
+    var n300: Int, n100: Int, n50: Int, misses: Int
+    var mark: String
+    var fullCombo: Bool
+    var failed: Bool
+    var newBest = false
+}
+
+/// Gameplay. Relax (on by default) hits circles for you when the cursor is on them; without it you tap.
 final class GameScene: SKScene {
-    private let map: Beatmap
+    private enum State { case loading, playing, paused, failing, failed, finished }
+
+    let map: Beatmap
+    let mods: Mods
+    private let diff: Difficulty
+    private let cfg = GameSettings()
     private let hitWindow: HitWindow
     private var score: Score
+    private var health: Health
     private let input = CursorInput()
-    private var player: AVAudioPlayer?
+    private var state = State.loading
 
-    private var nextObject = 0
-    private var active: [ObjectNode] = []
-    private var startHostTime: CFTimeInterval = 0
+    // Timing
+    private var player: AVAudioPlayer?
+    private var startHost: CFTimeInterval = 0
     private var leadIn: Double = 1500
     private var audioStarted = false
-    private var finished = false
-    private var pausedByUser = false
+    private var lastAudio: Double = -1, lastHost: CFTimeInterval = 0
+    private var lastNow: Double = -10_000
+    private var latency: Double = 0
     private var pausedAt: CFTimeInterval = 0
+    private var failStart: CFTimeInterval = 0
 
-    private let scoreLabel = SKLabelNode(fontNamed: "Menlo-Bold")
-    private let comboLabel = SKLabelNode(fontNamed: "Menlo-Bold")
-    private let accuracyLabel = SKLabelNode(fontNamed: "Menlo-Bold")
-    private var cursorNodes: [SKSpriteNode] = []
+    // Objects
+    private var nextObject = 0
+    private var active: [ObjectNode] = []
+    private var sliderBreaks = 0
+    private var autoIndex = 0
+    private var lastCursor = CGPoint.zero
 
-    // Playfield: 80% of screen height, 4:3, centred.
-    private var fieldScale: CGFloat { size.height * 0.8 / 384 }
-    private var objectScale: CGFloat { CGFloat(droidScale(cs: map.cs)) * fieldScale }
+    // Layout
+    private var fieldScale: CGFloat { size.height * 0.8 / 384 * cfg.playfield }
+    private var objectScale: CGFloat { CGFloat(droidScale(cs: diff.cs)) * fieldScale }
     private var radius: CGFloat { 64 * objectScale }
+    private var stackScale: CGFloat { (1 - 0.7 * (CGFloat(diff.cs) - 5) / 5) / 2 }
 
-    init(size: CGSize, map: Beatmap) {
+    // HUD
+    private let hud = SKNode()
+    private let scoreNode = SKNode(), accuracyNode = SKNode(), comboNode = SKNode()
+    private let healthColour = Assets.sprite("scorebar-colour")
+    private let progressBar = SKSpriteNode(color: UIColor(white: 1, alpha: 0.6), size: CGSize(width: 1, height: 4))
+    private let fpsLabel = SKLabelNode(fontNamed: "Menlo-Bold")
+    private let statsLabel = SKLabelNode(fontNamed: "Menlo-Bold")
+    private let loadingLabel = SKLabelNode(fontNamed: "HelveticaNeue-Light")
+    private var skipButton: SKSpriteNode?
+    private var displayedScore = -1, displayedCombo = -1, displayedAccuracy = -1.0
+    private var cursorNodes: [SKSpriteNode] = []
+    private var frames = 0
+    private var fpsClock: CFTimeInterval = 0
+    private var breakIndex = 0
+    private var inBreak = false
+    private var backgroundNode: SKSpriteNode?
+    private var haptics: UIImpactFeedbackGenerator?
+
+    init(size: CGSize, map: Beatmap, mods: Mods) {
         self.map = map
-        hitWindow = HitWindow(od: Double(map.od))
-        score = Score(map: map)
+        self.mods = mods
+        diff = Difficulty(map: map, mods: mods)
+        hitWindow = HitWindow(od: Double(diff.od))
+        score = Score(difficulty: diff, mods: mods)
+        health = Health(hp: diff.hp)
         super.init(size: size)
         scaleMode = .aspectFit
+        input.palmRejection = cfg.palmRejection
     }
 
     required init?(coder: NSCoder) { fatalError("not used") }
 
-    private func toScreen(_ p: CGPoint) -> CGPoint {
-        CGPoint(x: size.width / 2 + (p.x - 256) * fieldScale, y: size.height / 2 - (p.y - 192) * fieldScale)
-    }
+    // MARK: setup
 
     override func didMove(to view: SKView) {
         backgroundColor = .black
+        view.isMultipleTouchEnabled = true
+        Assets.beatmapFolder = Settings.shared.bool("beatmapSkin") ? map.folder : nil
+        Sounds.shared.beatmapFolder = Settings.shared.bool("beatmapSkin") ? map.folder : nil
+        MusicPlayer.shared.halt()
+        if cfg.vibrateCircle || cfg.vibrateSlider || cfg.vibrateSpinner {
+            haptics = UIImpactFeedbackGenerator(style: .light)
+        }
+
         if let name = map.background,
-           let image = UIImage(contentsOfFile: map.url.deletingLastPathComponent().appendingPathComponent(name).path) {
+           let image = UIImage(contentsOfFile: map.folder.appendingPathComponent(name).path) {
             let bg = SKSpriteNode(texture: SKTexture(image: image))
-            let s = max(size.width / image.size.width, size.height / image.size.height)
+            let sx = size.width / image.size.width, sy = size.height / image.size.height
+            let s = cfg.keepAspect ? min(sx, sy) : max(sx, sy)
             bg.size = CGSize(width: image.size.width * s, height: image.size.height * s)
             bg.position = CGPoint(x: size.width / 2, y: size.height / 2)
-            bg.alpha = 0.25
+            bg.alpha = 1 - cfg.dim
             bg.zPosition = -100
             addChild(bg)
+            backgroundNode = bg
         }
-        addLabel(scoreLabel, x: size.width - 20, y: size.height - 50, size: 40, align: .right)
-        addLabel(accuracyLabel, x: size.width - 20, y: size.height - 90, size: 24, align: .right)
-        addLabel(comboLabel, x: 20, y: 20, size: 40, align: .left)
-        let pause = SKLabelNode(fontNamed: "Menlo-Bold")
-        pause.text = "II"
-        pause.name = "pause"
-        pause.fontSize = 36
-        pause.position = CGPoint(x: 40, y: size.height - 50)
-        pause.zPosition = 500
-        addChild(pause)
+        if cfg.border {
+            let rect = CGRect(x: size.width / 2 - 256 * fieldScale, y: size.height / 2 - 192 * fieldScale,
+                              width: 512 * fieldScale, height: 384 * fieldScale)
+            let border = SKShapeNode(rect: rect)
+            border.strokeColor = UIColor(white: 1, alpha: 0.4)
+            border.lineWidth = 2
+            border.zPosition = -50
+            addChild(border)
+        }
+        buildHUD()
 
-        let audio = map.url.deletingLastPathComponent().appendingPathComponent(map.audioFile)
-        player = try? AVAudioPlayer(contentsOf: audio)
-        guard player?.prepareToPlay() == true else {
-            finish(message: "This song's audio format can't be played yet.")
-            return
+        loadingLabel.text = "Loading..."
+        loadingLabel.fontSize = 36
+        loadingLabel.position = CGPoint(x: size.width / 2, y: size.height / 2)
+        loadingLabel.zPosition = 900
+        addChild(loadingLabel)
+
+        let audio = map.folder.appendingPathComponent(map.audioFile)
+        Task { [weak self] in
+            let url = await AudioLoader.playable(audio)
+            guard let self else { return }
+            self.begin(audioURL: url)
         }
-        Sounds.shared.preload(["normal-hitnormal", "soft-hitnormal", "drum-hitnormal", "combobreak"])
-        leadIn = max(1500, map.preempt - (map.objects.first?.time ?? 0) + 500)
-        startHostTime = CACurrentMediaTime()
-        updateHUD()
-        NotificationCenter.default.addObserver(self, selector: #selector(pauseGame),
-                                               name: UIApplication.willResignActiveNotification, object: nil)
     }
 
-    private func addLabel(_ label: SKLabelNode, x: CGFloat, y: CGFloat, size: CGFloat,
-                          align: SKLabelHorizontalAlignmentMode) {
-        label.position = CGPoint(x: x, y: y)
-        label.horizontalAlignmentMode = align
-        label.fontSize = size
-        label.zPosition = 500
-        addChild(label)
+    private func begin(audioURL: URL?) {
+        guard state == .loading else { return }
+        guard let audioURL, let p = try? AVAudioPlayer(contentsOf: audioURL) else {
+            loadingLabel.text = "This song's audio could not be played.\nTap to go back."
+            loadingLabel.numberOfLines = 0
+            loadingLabel.preferredMaxLayoutWidth = size.width * 0.8
+            state = .finished
+            return
+        }
+        p.enableRate = true
+        p.volume = Settings.shared.musicVolume
+        p.prepareToPlay()
+        p.rate = Float(mods.rate)
+        player = p
+        loadingLabel.removeFromParent()
+
+        let setOffset = Double(Library.sets.first { $0.folder == map.folder.lastPathComponent }?.offset ?? 0)
+        latency = AVAudioSession.sharedInstance().outputLatency * 1000 + cfg.offset + setOffset
+        leadIn = max(1500, Difficulty(map: map, mods: mods).preempt - (map.objects.first?.time ?? 0) + 500)
+        startHost = CACurrentMediaTime()
+        fpsClock = startHost
+        state = .playing
+        Sounds.shared.preload(["normal-hitnormal", "soft-hitnormal", "drum-hitnormal", "combobreak",
+                               "normal-slidertick", "normal-sliderslide", "failsound", "sectionpass", "sectionfail"])
+        NotificationCenter.default.addObserver(self, selector: #selector(pauseGame),
+                                               name: UIApplication.willResignActiveNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(pauseGame),
+                                               name: AVAudioSession.interruptionNotification, object: nil)
     }
 
     override func willMove(from view: SKView) {
         player?.stop()
+        Sounds.shared.stopLoop()
         NotificationCenter.default.removeObserver(self)
+        Assets.beatmapFolder = nil
+        Sounds.shared.beatmapFolder = nil
     }
 
-    /// Song time in milliseconds. Negative during the lead-in.
-    private var songTime: Double {
-        if audioStarted, let player { return player.currentTime * 1000 }
-        return (CACurrentMediaTime() - startHostTime) * 1000 - leadIn
+    private func buildHUD() {
+        hud.zPosition = 500
+        addChild(hud)
+        let bg = Assets.sprite("scorebar-bg")
+        bg.anchorPoint = CGPoint(x: 0, y: 1)
+        bg.position = CGPoint(x: 10, y: size.height - 10)
+        hud.addChild(bg)
+        healthColour.anchorPoint = CGPoint(x: 0, y: 0.5)
+        healthColour.position = CGPoint(x: 25, y: -bg.size.height / 2)
+        bg.addChild(healthColour)
+        healthColour.zPosition = 0.1
+
+        scoreNode.position = CGPoint(x: size.width - 14, y: size.height - 36)
+        accuracyNode.position = CGPoint(x: size.width - 14, y: size.height - 80)
+        comboNode.position = CGPoint(x: 14, y: 40)
+        [scoreNode, accuracyNode, comboNode].forEach { hud.addChild($0) }
+
+        progressBar.anchorPoint = CGPoint(x: 0, y: 1)
+        progressBar.position = CGPoint(x: 0, y: size.height)
+        progressBar.size.width = 1
+        hud.addChild(progressBar)
+
+        for label in [fpsLabel, statsLabel] {
+            label.fontSize = 18
+            label.fontColor = UIColor(white: 1, alpha: 0.8)
+            hud.addChild(label)
+        }
+        fpsLabel.horizontalAlignmentMode = .left
+        fpsLabel.position = CGPoint(x: 14, y: size.height - 86)
+        fpsLabel.isHidden = !cfg.showFPS
+        statsLabel.horizontalAlignmentMode = .right
+        statsLabel.position = CGPoint(x: size.width - 14, y: size.height - 108)
+        statsLabel.isHidden = !cfg.showStats
+
+        let pause = SKLabelNode(fontNamed: "Menlo-Bold")
+        pause.text = "II"
+        pause.name = "pause"
+        pause.fontSize = 30
+        pause.position = CGPoint(x: size.width / 2, y: size.height - 40)
+        pause.alpha = 0.5
+        hud.addChild(pause)
+
+        hud.isHidden = cfg.hideUI
+        refreshHUD(force: true)
     }
+
+    // MARK: coordinates
+
+    private func toScreen(_ p: CGPoint) -> CGPoint {
+        let y = mods.has(.hardRock) ? 384 - p.y : p.y
+        return CGPoint(x: size.width / 2 + (p.x - 256) * fieldScale, y: size.height / 2 - (y - 192) * fieldScale)
+    }
+
+    private func converter(for object: HitObject) -> (CGPoint) -> CGPoint {
+        let offset = CGFloat(object.stackHeight) * -6.4 * stackScale
+        return { [unowned self] p in self.toScreen(CGPoint(x: p.x + offset, y: p.y + offset)) }
+    }
+
+    // MARK: time
+
+    private func songTime() -> Double {
+        let host = CACurrentMediaTime()
+        if audioStarted, let p = player {
+            let audio = p.currentTime * 1000
+            if audio != lastAudio { lastAudio = audio; lastHost = host }
+            var estimate = lastAudio + (host - lastHost) * 1000 * mods.rate
+            if abs(estimate - audio) > 40 { estimate = audio }
+            return estimate - latency
+        }
+        return (host - startHost) * 1000 * mods.rate - leadIn - latency
+    }
+
+    // MARK: frame
 
     override func update(_ currentTime: TimeInterval) {
-        guard !finished, !pausedByUser, let player else { return }
-        if !audioStarted, songTime >= 0 {
+        frames += 1
+        let host = CACurrentMediaTime()
+        if host - fpsClock >= 0.5, state != .loading {
+            fpsLabel.text = "\(Int(Double(frames) / (host - fpsClock))) fps"
+            frames = 0
+            fpsClock = host
+        }
+        switch state {
+        case .playing: play()
+        case .failing: failAnimation()
+        default: break
+        }
+    }
+
+    private func play() {
+        guard let player else { return }
+        if !audioStarted, (CACurrentMediaTime() - startHost) * 1000 * mods.rate >= leadIn {
             player.play()
             audioStarted = true
         }
-        // currentTime resets to 0 when the song ends, so handle that case first.
         if audioStarted, !player.isPlaying {
-            active.forEach { complete($0, result: 0) }
-            active.removeAll()
-            finish()
+            finishPlay()
             return
         }
-        let now = songTime
+        let now = songTime()
+        let dt = lastNow < -9000 ? 0 : max(0, now - lastNow)
+        lastNow = now
 
-        while nextObject < map.objects.count, map.objects[nextObject].time - map.preempt <= now {
+        spawn(now)
+        processBreaks(now)
+
+        if !inBreak, now > (map.objects.first?.time ?? 0) - 500 { health.drain(ms: dt) }
+
+        let virtual = mods.has(.auto) ? autoCursor(now) : nil
+        for tap in input.consumeTaps() where !mods.relaxLike { manualTap(tap.position, now: now) }
+
+        var i = 0
+        while i < active.count {
+            let node = active[i]
+            if step(node, now: now, virtual: virtual) {
+                node.finish(hit: node.hits > 0 || node.headJudged)
+                active.remove(at: i)
+            } else {
+                node.refresh(now: now)
+                i += 1
+            }
+        }
+        updateSlideSound()
+        updateCursors(virtual)
+        refreshHUD()
+        if fails() { startFail(); return }
+        updateSkip(now)
+
+        let first = map.objects.first?.time ?? 0
+        let last = map.objects.last?.endTime ?? 0
+        progressBar.size.width = size.width * CGFloat(min(1, max(0, (now - first) / max(1, last - first))))
+        if nextObject == map.objects.count, active.isEmpty, now > last + 1000 { finishPlay() }
+    }
+
+    private func spawn(_ now: Double) {
+        let preempt = diff.preempt
+        while nextObject < map.objects.count, map.objects[nextObject].time - preempt <= now {
             let object = map.objects[nextObject]
-            let fallback: [UIColor] = [.orange, .green, .systemBlue, .red]
-            let palette = map.colors.isEmpty ? fallback : map.colors
+            let palette: [UIColor] = cfg.customColors
+                ?? (!map.colors.isEmpty ? map.colors : (!Skin.config.comboColors.isEmpty ? Skin.config.comboColors
+                    : [UIColor(red: 0, green: 0.79, blue: 0, alpha: 1), UIColor(red: 0.07, green: 0.49, blue: 1, alpha: 1),
+                       UIColor(red: 0.95, green: 0.09, blue: 0.22, alpha: 1), UIColor(red: 1, green: 0.75, blue: 0, alpha: 1)]))
             let node = ObjectNode(object: object, color: palette[object.comboColor % palette.count],
-                                  scale: objectScale, convert: { self.toScreen($0) })
+                                  scale: objectScale, preempt: preempt, hidden: mods.has(.hidden),
+                                  firstObject: nextObject == 0, cfg: cfg, fieldHeight: size.height,
+                                  convert: converter(for: object))
             node.zPosition = 100 - CGFloat(nextObject % 5000) * 0.01
             node.alpha = 0
             addChild(node)
             active.append(node)
             nextObject += 1
         }
-
-        active.removeAll { node in
-            let done = step(node, now: now)
-            if done { node.run(.sequence([.fadeOut(withDuration: 0.2), .removeFromParent()])) }
-            return done
-        }
-
-        updateCursors()
-        if nextObject == map.objects.count, active.isEmpty,
-           now > (map.objects.last?.time ?? 0) + 3000 { finish() }
     }
 
-    /// Advances one object. Returns true when it is finished.
-    private func step(_ node: ObjectNode, now: Double) -> Bool {
+    // MARK: breaks
+
+    private func processBreaks(_ now: Double) {
+        while breakIndex < map.breaks.count, now > map.breaks[breakIndex].end { breakIndex += 1; inBreak = false }
+        guard breakIndex < map.breaks.count else { return }
+        let b = map.breaks[breakIndex]
+        let inside = now >= b.start && now <= b.end
+        if inside, !inBreak {
+            inBreak = true
+            backgroundNode?.run(.fadeAlpha(to: min(1, (1 - cfg.dim) + 0.25), duration: 0.5))
+            if b.end - b.start > 2000 {
+                let pass = health.value >= 0.5
+                let icon = Assets.sprite(pass ? "section-pass" : "section-fail")
+                icon.position = CGPoint(x: size.width / 2, y: size.height / 2)
+                icon.zPosition = 400
+                icon.alpha = 0
+                addChild(icon)
+                icon.run(.sequence([.fadeIn(withDuration: 0.3), .wait(forDuration: 1.4), .fadeOut(withDuration: 0.3), .removeFromParent()]))
+                Sounds.shared.play(pass ? "sectionpass" : "sectionfail")
+            }
+        } else if !inside, inBreak {
+            inBreak = false
+            backgroundNode?.run(.fadeAlpha(to: 1 - cfg.dim, duration: 0.5))
+        }
+    }
+
+    // MARK: cursor
+
+    /// Autoplay cursor: glides between objects and follows sliders and spinners.
+    private func autoCursor(_ now: Double) -> CGPoint {
+        let objects = map.objects
+        while autoIndex < objects.count - 1, objects[autoIndex].endTime < now { autoIndex += 1 }
+        let o = objects[autoIndex]
+        func screen(_ p: CGPoint) -> CGPoint { converter(for: o)(p) }
+        if now >= o.time {
+            switch o.kind {
+            case .circle: return screen(o.position)
+            case let .slider(path, spans, spanDuration, _):
+                let elapsed = min(now - o.time, Double(spans) * spanDuration)
+                let span = min(spans - 1, Int(elapsed / spanDuration))
+                var p = elapsed / spanDuration - Double(span)
+                if span % 2 == 1 { p = 1 - p }
+                return screen(path.position(at: p))
+            case .spinner:
+                let center = toScreen(CGPoint(x: 256, y: 192))
+                let a = CGFloat(now) * 0.03
+                return CGPoint(x: center.x + cos(a) * 80, y: center.y + sin(a) * 80)
+            }
+        }
+        let from: CGPoint, start: Double
+        if autoIndex > 0 {
+            let prev = objects[autoIndex - 1]
+            from = converter(for: prev)(prev.endPosition)
+            start = prev.endTime
+        } else {
+            from = toScreen(CGPoint(x: 256, y: 192))
+            start = o.time - 1000
+        }
+        let t = CGFloat(min(1, max(0, (now - start) / max(1, o.time - start))))
+        let eased = t * t * (3 - 2 * t)
+        let to = screen(o.position)
+        return CGPoint(x: from.x + (to.x - from.x) * eased, y: from.y + (to.y - from.y) * eased)
+    }
+
+    private func cursorPositions(_ virtual: CGPoint?) -> [CGPoint] {
+        virtual.map { [$0] } ?? input.all.map(\.position)
+    }
+
+    private func downPositions(_ virtual: CGPoint?) -> [CGPoint] {
+        virtual.map { [$0] } ?? input.all.filter(\.isDown).map(\.position)
+    }
+
+    private func isOver(_ p: CGPoint, radius: CGFloat, positions: [CGPoint]) -> Bool {
+        positions.contains { hypot($0.x - p.x, $0.y - p.y) <= radius }
+    }
+
+    private func updateCursors(_ virtual: CGPoint?) {
+        guard cfg.showCursor else { return }
+        let down = downPositions(virtual)
+        while cursorNodes.count < down.count {
+            let node = Assets.sprite("cursor")
+            node.setScale(cfg.cursorScale)
+            node.zPosition = 800
+            addChild(node)
+            cursorNodes.append(node)
+        }
+        for (i, node) in cursorNodes.enumerated() {
+            node.isHidden = i >= down.count
+            if i < down.count { node.position = down[i] }
+        }
+    }
+
+    // MARK: hit logic
+
+    /// True when every earlier object has had its head judged, so this one may be hit (note lock).
+    private func unlocked(_ node: ObjectNode) -> Bool {
+        for other in active {
+            if other === node { return true }
+            if !other.headJudged && !other.object.isSpinner { return false }
+        }
+        return true
+    }
+
+    private func manualTap(_ p: CGPoint, now: Double) {
+        for node in active where !node.object.isSpinner && !node.headJudged {
+            guard unlocked(node) else { return }
+            guard hypot(node.headPosition.x - p.x, node.headPosition.y - p.y) <= radius else { continue }
+            let offset = now - node.object.time
+            guard abs(offset) <= hitWindow.meh else { return }
+            node.pendingResult = hitWindow.result(for: offset)
+            return
+        }
+    }
+
+    /// Advances one object. Returns true when it is finished and should be removed.
+    private func step(_ node: ObjectNode, now: Double, virtual: CGPoint?) -> Bool {
         let object = node.object
-        let untilHit = object.time - now
-        node.alpha = CGFloat(min(1, max(0, (map.preempt - untilHit) / min(400, map.preempt))))
-        node.approach.setScale(objectScale * (1 + 2 * CGFloat(max(0, untilHit) / map.preempt)))
+        let positions = cursorPositions(virtual)
+        let downs = downPositions(virtual)
+        let relax = mods.relaxLike
 
         switch object.kind {
         case .circle:
-            // Relax: judged as soon as a cursor is on the circle at or after its time.
-            if now >= object.time, cursor(over: node.head.position, radius: radius) {
-                complete(node, result: hitWindow.result(for: now - object.time))
-                return true
+            var result: Int?
+            if relax {
+                if now >= object.time, unlocked(node),
+                   isOver(node.headPosition, radius: radius, positions: positions) {
+                    result = hitWindow.result(for: now - object.time)
+                }
+            } else {
+                result = node.pendingResult
             }
-            if now - object.time > hitWindow.meh {
-                complete(node, result: 0)
+            if result == nil, now - object.time > hitWindow.meh { result = 0 }
+            if let result {
+                node.headJudged = true
+                complete(node, result: result)
                 return true
             }
 
         case let .slider(path, spans, spanDuration, _):
-            if !node.headJudged, now >= object.time {
-                if cursor(over: node.head.position, radius: radius) {
+            if !node.headJudged {
+                var hit: Bool?
+                if relax {
+                    if now >= object.time, unlocked(node), isOver(node.headPosition, radius: radius, positions: positions) {
+                        hit = now - object.time <= hitWindow.meh
+                    }
+                } else if let result = node.pendingResult {
+                    hit = result > 0
+                }
+                if hit == nil, now - object.time > min(hitWindow.meh, max(40, spanDuration)) { hit = false }
+                if let hit {
                     node.headJudged = true
-                    if now - object.time <= hitWindow.meh {
+                    if hit {
                         node.hits += 1
                         score.sliderPoint(30)
-                        playHit(object)
-                    } else { score.breakCombo() }
-                    node.head.isHidden = true
-                    node.approach.isHidden = true
-                    updateHUD()
-                } else if now - object.time > min(hitWindow.meh, spanDuration) {
-                    node.headJudged = true
-                    node.head.isHidden = true
-                    node.approach.isHidden = true
-                    score.breakCombo()
-                    updateHUD()
+                        health.sliderPoint(hit: true, value: 30)
+                        playHit(object, edge: 0)
+                        node.headHit()
+                        vibrate(cfg.vibrateSlider)
+                        showJudgement(300, at: node.headPosition, small: true)
+                    } else {
+                        score.breakCombo()
+                        sliderBreaks += 1
+                        health.sliderPoint(hit: false, value: 30)
+                        node.headMissed()
+                    }
+                    refreshHUD()
                 }
             }
             if now >= object.time {
@@ -183,127 +500,306 @@ final class GameScene: SKScene {
                 let span = min(spans - 1, Int(elapsed / spanDuration))
                 var progress = elapsed / spanDuration - Double(span)
                 if span % 2 == 1 { progress = 1 - progress }
-                let position = toScreen(path.position(at: progress))
-                // The follow circle doubles the allowed distance once tracking.
+                let position = converter(for: object)(path.position(at: progress))
                 let reach = node.tracking ? radius * 2 : radius
-                node.tracking = node.headJudged && input.all.contains {
-                    $0.isDown && hypot($0.position.x - position.x, $0.position.y - position.y) <= reach
-                }
-                node.ball?.isHidden = false
-                node.ball?.position = position
-                node.follow?.isHidden = !node.tracking
-                node.follow?.position = position
+                node.tracking = node.headJudged && isOver(position, radius: reach, positions: downs)
+                node.placeBall(at: position)
 
                 while node.headJudged, node.nextEvent < node.events.count, node.events[node.nextEvent].time <= now {
+                    let e = node.events[node.nextEvent]
                     if node.tracking {
                         node.hits += 1
-                        score.sliderPoint(node.events[node.nextEvent].value)
-                        playHit(object)
-                    } else { score.breakCombo() }
+                        score.sliderPoint(e.value)
+                        health.sliderPoint(hit: true, value: e.value)
+                        if e.kind == .tick {
+                            Sounds.shared.play(sliderSound("slidertick", object), volume: 1)
+                        } else {
+                            playHit(object, edge: e.edge)
+                        }
+                        vibrate(cfg.vibrateSlider)
+                    } else {
+                        score.breakCombo()
+                        sliderBreaks += 1
+                        health.sliderPoint(hit: false, value: e.value)
+                    }
+                    node.eventHandled(node.nextEvent, hit: node.tracking)
                     node.nextEvent += 1
-                    updateHUD()
+                    refreshHUD()
                 }
                 if node.headJudged, node.nextEvent == node.events.count {
-                    let ratio = Double(node.hits) / Double(node.total)
-                    complete(node, result: ratio >= 1 ? 300 : ratio >= 0.5 ? 100 : ratio > 0 ? 50 : 0)
+                    node.tracking = false
+                    let ratio = Double(node.hits) / Double(max(1, node.total))
+                    let result = ratio >= 1 ? 300 : ratio >= 0.5 ? 100 : ratio > 0 ? 50 : 0
+                    complete(node, result: result, at: position)
                     return true
                 }
             }
 
         case let .spinner(end):
-            if now >= object.time {
-                let center = node.head.position
+            guard now >= object.time, let view = node.spinner else { break }
+            let center = node.headPosition
+            let seconds = (end - object.time) / 1000
+            let rate = spinsPerSecond()
+            let needed = max(1, CGFloat(seconds * rate).rounded(.down))
+            var delta: CGFloat = 0
+            if mods.has(.auto) {
+                delta = 0.5
+            } else {
                 for (id, c) in input.cursors where c.isDown {
                     let angle = atan2(c.position.y - center.y, c.position.x - center.x)
                     if let last = node.lastAngle[id] {
-                        var delta = angle - last
-                        if delta > .pi { delta -= 2 * .pi }
-                        if delta < -.pi { delta += 2 * .pi }
-                        node.spin += abs(delta)
-                        node.head.zRotation += delta
+                        var d = angle - last
+                        if d > .pi { d -= 2 * .pi }
+                        if d < -.pi { d += 2 * .pi }
+                        delta += d
                     }
                     node.lastAngle[id] = angle
                 }
-                if !input.all.contains(where: \.isDown) { node.lastAngle.removeAll() }
+                if !input.anyDown { node.lastAngle.removeAll() }
             }
+            node.spin += abs(delta)
+            let rotations = node.spin / (2 * .pi)
+            let extra = Int(rotations - needed)
+            if extra > node.bonusSpins {
+                node.bonusSpins = extra
+                score.bonus(1000)
+                Sounds.shared.play("spinnerbonus")
+            }
+            view.update(rotation: delta, progress: rotations / needed, cleared: rotations >= needed)
+            if delta != 0 { vibrate(cfg.vibrateSpinner, throttle: true) }
             if now >= end {
-                // Simplified requirement; the Android spinner formula is not yet ported.
-                let needed = CGFloat((end - object.time) / 1000 * (2 + 0.2 * Double(map.od))) * 2 * .pi
-                let ratio = needed > 0 ? node.spin / needed : 1
-                complete(node, result: ratio >= 1 ? 300 : ratio >= 0.9 ? 100 : ratio >= 0.7 ? 50 : 0)
+                let ratio = rotations / needed
+                complete(node, result: ratio >= 1 ? 300 : ratio >= 0.9 ? 100 : ratio >= 0.75 ? 50 : 0)
                 return true
             }
         }
         return false
     }
 
-    private func cursor(over p: CGPoint, radius: CGFloat) -> Bool {
-        input.all.contains { hypot($0.position.x - p.x, $0.position.y - p.y) <= radius }
+    /// Lazer's DifficultyRange(OD, 1.5, 2.5, 3.75).
+    private func spinsPerSecond() -> Double {
+        let od = Double(diff.od)
+        return od > 5 ? 2.5 + (3.75 - 2.5) * (od - 5) / 5 : 2.5 - (2.5 - 1.5) * (5 - od) / 5
     }
 
-    private func complete(_ node: ObjectNode, result: Int) {
+    private func complete(_ node: ObjectNode, result: Int, at position: CGPoint? = nil) {
+        let object = node.object
         let hadCombo = score.combo
-        var isSlider = false
-        if case .slider = node.object.kind { isSlider = true }
-        score.judge(result, addsCombo: !isSlider)
+        score.judge(result, addsCombo: !object.isSlider)
+        if !object.isSlider {
+            health.judge(result)
+            if result == 0 { sliderBreaks += 1 }
+        }
         if result == 0 {
             if hadCombo > 20 { Sounds.shared.play("combobreak") }
-        } else if case .circle = node.object.kind {
-            playHit(node.object)
+            if object.isSlider { node.headMissed() }
+        } else if !object.isSpinner {
+            if !object.isSlider {
+                playHit(object, edge: 0)
+                node.headHit()
+                vibrate(cfg.vibrateCircle)
+            }
         }
-        let image = Assets.sprite("hit\(result)")
-        image.position = node.ball?.position ?? node.head.position
-        image.zPosition = 300
-        image.setScale(objectScale)
-        addChild(image)
-        image.run(.sequence([.wait(forDuration: 0.4), .fadeOut(withDuration: 0.3), .removeFromParent()]))
-        updateHUD()
+        let at = position ?? node.headPosition
+        showJudgement(result, at: at)
+        if cfg.lighting, result > 0 {
+            let light = Assets.sprite("lighting")
+            light.blendMode = .add
+            light.position = at
+            light.setScale(objectScale * 2.5)
+            light.zPosition = 250
+            addChild(light)
+            light.run(.sequence([.fadeOut(withDuration: 0.25), .removeFromParent()]))
+        }
+        refreshHUD()
     }
 
-    private func playHit(_ object: HitObject) {
-        let point = map.timingPoint(at: object.time + 5)
-        var set = point?.sampleSet ?? 0
-        if set == 0 { set = map.defaultSampleSet }
-        let bank = set == 2 ? "soft" : set == 3 ? "drum" : "normal"
-        let volume = point?.volume ?? 1
-        Sounds.shared.play("\(bank)-hitnormal", volume: volume)
-        for (bit, name) in [(2, "hitwhistle"), (4, "hitfinish"), (8, "hitclap")] where object.hitSound & bit != 0 {
-            Sounds.shared.play("\(bank)-\(name)", volume: volume)
+    private func showJudgement(_ result: Int, at p: CGPoint, small: Bool = false) {
+        if small { return }
+        let sprite = Assets.sprite("hit\(result)")
+        sprite.position = CGPoint(x: p.x, y: p.y - radius * 0.1)
+        sprite.zPosition = 300
+        sprite.setScale(objectScale * 0.5)
+        addChild(sprite)
+        if result == 0 {
+            sprite.run(.sequence([.group([.scale(to: objectScale * 0.9, duration: 0.15),
+                                          .moveBy(x: 0, y: -radius * 0.4, duration: 0.6)]),
+                                  .fadeOut(withDuration: 0.2), .removeFromParent()]))
+        } else {
+            sprite.run(.sequence([.scale(to: objectScale * 0.85, duration: 0.12),
+                                  .wait(forDuration: 0.35), .fadeOut(withDuration: 0.25), .removeFromParent()]))
         }
     }
 
-    private func updateHUD() {
-        scoreLabel.text = String(format: "%08d", score.total)
-        comboLabel.text = "\(score.combo)x"
-        accuracyLabel.text = String(format: "%.2f%%", score.accuracy * 100)
+    private func vibrate(_ enabled: Bool, throttle: Bool = false) {
+        guard enabled, let haptics else { return }
+        if throttle, frames % 6 != 0 { return }
+        haptics.impactOccurred(intensity: cfg.vibrateIntensity)
     }
 
-    private func updateCursors() {
-        let down = input.all.filter(\.isDown)
-        while cursorNodes.count < down.count {
-            let node = Assets.sprite("cursor")
-            node.zPosition = 400
-            addChild(node)
-            cursorNodes.append(node)
+    // MARK: sound
+
+    private func bankName(_ id: Int) -> String { id == 2 ? "soft" : id == 3 ? "drum" : "normal" }
+
+    private func sliderSound(_ what: String, _ object: HitObject) -> String {
+        let tp = map.timingPoint(at: object.time + 5)
+        var bank = object.normalBank
+        if bank == 0 { bank = tp?.sampleSet ?? 0 }
+        if bank == 0 { bank = map.defaultSampleSet }
+        return "\(bankName(bank))-\(what)"
+    }
+
+    private func playHit(_ object: HitObject, edge: Int) {
+        let tp = map.timingPoint(at: object.time + 5)
+        var normal = object.normalBank
+        if normal == 0 { normal = tp?.sampleSet ?? 0 }
+        if normal == 0 { normal = map.defaultSampleSet }
+        var addition = object.additionBank
+        if addition == 0 { addition = normal }
+        let volume = object.sampleVolume > 0 ? object.sampleVolume : (tp?.volume ?? 1)
+        let index = object.sampleIndex > 0 ? object.sampleIndex : (tp?.sampleIndex ?? 0)
+        let sound = edge < object.edgeSounds.count ? object.edgeSounds[edge] : object.hitSound
+
+        func play(_ bank: Int, _ what: String) {
+            let base = "\(bankName(bank))-\(what)"
+            if index > 1 { Sounds.shared.play("\(base)\(index)", fallback: base, volume: volume) }
+            else { Sounds.shared.play(base, volume: volume) }
         }
-        for (i, node) in cursorNodes.enumerated() {
-            node.isHidden = i >= down.count
-            if i < down.count { node.position = down[i].position }
+        play(normal, "hitnormal")
+        for (bit, what) in [(2, "hitwhistle"), (4, "hitfinish"), (8, "hitclap")] where sound & bit != 0 {
+            play(addition, what)
         }
     }
+
+    private func updateSlideSound() {
+        if let node = active.first(where: { $0.tracking }) {
+            Sounds.shared.startLoop(sliderSound("sliderslide", node.object), volume: 0.8)
+        } else {
+            Sounds.shared.stopLoop()
+        }
+    }
+
+    // MARK: HUD
+
+    private func refreshHUD(force: Bool = false) {
+        if force || score.total != displayedScore {
+            displayedScore = score.total
+            scoreNode.removeAllChildren()
+            scoreNode.addChild(Assets.number(String(format: "%08d", score.total), prefix: Skin.config.scorePrefix,
+                                             scale: 0.85, align: .right))
+        }
+        if force || abs(score.accuracy - displayedAccuracy) > 0.00001 {
+            displayedAccuracy = score.accuracy
+            accuracyNode.removeAllChildren()
+            accuracyNode.addChild(Assets.number(String(format: "%.2f%%", score.accuracy * 100),
+                                                prefix: Skin.config.scorePrefix, scale: 0.55, align: .right))
+        }
+        if force || score.combo != displayedCombo {
+            let grew = score.combo > displayedCombo
+            displayedCombo = score.combo
+            comboNode.removeAllChildren()
+            let number = Assets.number("\(score.combo)x", prefix: Skin.config.scorePrefix, scale: 1.1, align: .left)
+            comboNode.addChild(number)
+            if cfg.comboAnim, grew {
+                number.setScale(1.25)
+                number.run(.scale(to: 1, duration: 0.12))
+            }
+        }
+        healthColour.xScale = CGFloat(max(0.0001, health.value))
+        if cfg.showStats {
+            statsLabel.text = "300:\(score.n300)  100:\(score.n100)  50:\(score.n50)  X:\(score.misses)"
+        }
+    }
+
+    // MARK: skip
+
+    private func updateSkip(_ now: Double) {
+        let first = map.objects.first?.time ?? 0
+        let show = audioStarted && now < first - 5000
+        if show, skipButton == nil {
+            let skip = Assets.sprite("play-skip")
+            skip.name = "skip"
+            skip.anchorPoint = CGPoint(x: 1, y: 0)
+            skip.position = CGPoint(x: size.width - 10, y: 10)
+            skip.zPosition = 600
+            skip.setScale(0.8)
+            addChild(skip)
+            skipButton = skip
+        } else if !show, let skip = skipButton {
+            skip.removeFromParent()
+            skipButton = nil
+        }
+    }
+
+    private func skipIntro() {
+        let first = map.objects.first?.time ?? 0
+        player?.currentTime = max(0, first - 2500 + latency) / 1000
+        lastAudio = -1
+        skipButton?.removeFromParent()
+        skipButton = nil
+    }
+
+    // MARK: fail
+
+    private func fails() -> Bool {
+        if mods.has(.auto) { return false }
+        if mods.has(.suddenDeath) && score.misses > 0 { return true }
+        if mods.has(.perfect) && (score.misses > 0 || score.n100 + score.n50 > 0 || sliderBreaks > 0) { return true }
+        return health.value <= 0 && !mods.has(.noFail)
+    }
+
+    private func startFail() {
+        state = .failing
+        failStart = CACurrentMediaTime()
+        Sounds.shared.stopLoop()
+        Sounds.shared.play("failsound")
+        cursorNodes.forEach { $0.isHidden = true }
+        let overlay = SKSpriteNode(color: UIColor(red: 0.5, green: 0, blue: 0, alpha: 1), size: size)
+        overlay.position = CGPoint(x: size.width / 2, y: size.height / 2)
+        overlay.alpha = 0
+        overlay.zPosition = 700
+        overlay.name = "failOverlay"
+        addChild(overlay)
+        overlay.run(.fadeAlpha(to: 0.5, duration: 1.2))
+    }
+
+    private func failAnimation() {
+        let t = CACurrentMediaTime() - failStart
+        player?.rate = Float(max(0.3, mods.rate * (1 - t / 1.4)))
+        player?.volume = Settings.shared.musicVolume * Float(max(0, 1 - t / 1.8))
+        if t > 1.5, state == .failing {
+            player?.stop()
+            state = .failed
+            showMenu(title: "Failed", canContinue: false)
+        }
+    }
+
+    // MARK: pause and menus
 
     @objc private func pauseGame() {
-        guard !finished, !pausedByUser else { return }
-        pausedByUser = true
-        player?.pause()
+        guard state == .playing else { return }
+        state = .paused
         pausedAt = CACurrentMediaTime()
+        player?.pause()
+        Sounds.shared.stopLoop()
+        showMenu(title: nil, canContinue: true)
+    }
+
+    private func showMenu(title: String?, canContinue: Bool) {
         let overlay = SKNode()
         overlay.name = "overlay"
-        overlay.zPosition = 600
-        for (name, y) in [("pause-continue", 120.0), ("pause-retry", -20.0), ("pause-back", -160.0)] {
+        overlay.zPosition = 1000
+        let dim = SKSpriteNode(color: .black, size: size)
+        dim.alpha = 0.6
+        dim.position = CGPoint(x: size.width / 2, y: size.height / 2)
+        overlay.addChild(dim)
+        var items = canContinue ? ["pause-continue"] : []
+        items += ["pause-retry", "pause-back"]
+        let gap = min(150, size.height / CGFloat(items.count + 1))
+        for (i, name) in items.enumerated() {
             let button = Assets.sprite(name)
             button.name = name
-            button.position = CGPoint(x: size.width / 2, y: size.height / 2 + y)
+            button.position = CGPoint(x: size.width / 2, y: size.height / 2 + gap * (CGFloat(items.count - 1) / 2 - CGFloat(i)))
             overlay.addChild(button)
         }
         addChild(overlay)
@@ -311,59 +807,53 @@ final class GameScene: SKScene {
 
     private func resume() {
         childNode(withName: "overlay")?.removeFromParent()
-        if !audioStarted { startHostTime += CACurrentMediaTime() - pausedAt }
+        if !audioStarted { startHost += CACurrentMediaTime() - pausedAt }
         if audioStarted { player?.play() }
-        pausedByUser = false
+        lastAudio = -1
+        state = .playing
     }
 
-    private func finish(message: String? = nil) {
-        guard !finished else { return }
-        finished = true
+    // MARK: finishing
+
+    private func finishPlay() {
+        guard state == .playing else { return }
+        state = .finished
         player?.stop()
-        removeAllChildren()
-        let lines = message.map { [$0] } ?? [
-            "\(map.title) [\(map.version)]",
-            "Score \(score.total)",
-            String(format: "Accuracy %.2f%%   Max combo %dx", score.accuracy * 100, score.maxCombo),
-            "300: \(score.n300)   100: \(score.n100)   50: \(score.n50)   Miss: \(score.misses)"]
-        for (i, text) in (lines + ["Tap to go back"]).enumerated() {
-            let label = SKLabelNode(fontNamed: "Menlo-Bold")
-            label.text = text
-            label.fontSize = 30
-            label.position = CGPoint(x: size.width / 2, y: size.height * 0.75 - CGFloat(i) * 60)
-            addChild(label)
+        Sounds.shared.stopLoop()
+        let hiddenLike = mods.has(.hidden)
+        var data = ResultData(map: map, mods: mods, score: score.total, accuracy: score.accuracy,
+                              maxCombo: score.maxCombo, n300: score.n300, n100: score.n100, n50: score.n50,
+                              misses: score.misses, mark: score.mark(hiddenLike: hiddenLike),
+                              fullCombo: score.misses == 0 && sliderBreaks == 0, failed: false)
+        if !mods.has(.auto) {
+            let key = "\(map.folder.lastPathComponent)/\(map.url.lastPathComponent)"
+            data.newBest = ScoreStore.add(ScoreRecord(
+                map: key, score: data.score, accuracy: data.accuracy, maxCombo: data.maxCombo, mark: data.mark,
+                mods: mods, date: Date().timeIntervalSince1970,
+                n300: data.n300, n100: data.n100, n50: data.n50, misses: data.misses))
         }
+        Router.shared.showResults(data)
     }
 
-    private func leave() {
-        view?.presentScene(MainMenuScene(size: size), transition: .fade(withDuration: 0.3))
-    }
+    // MARK: touches
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        if finished { leave(); return }
-        if let touch = touches.first {
+        if state == .finished { Router.shared.showSongSelect(); return }
+        if let touch = touches.first, state == .paused || state == .failed || state == .playing {
             let names = nodes(at: touch.location(in: self)).compactMap(\.name)
-            if pausedByUser {
+            if state != .playing {
                 if names.contains("pause-continue") { resume() }
-                else if names.contains("pause-retry") {
-                    view?.presentScene(GameScene(size: size, map: map))
-                } else if names.contains("pause-back") { leave() }
+                else if names.contains("pause-retry") { Router.shared.play(map: map, mods: mods) }
+                else if names.contains("pause-back") { Router.shared.showSongSelect() }
                 return
             }
             if names.contains("pause") { pauseGame(); return }
+            if names.contains("skip") { skipIntro(); return }
         }
         input.began(touches, in: self)
     }
 
-    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        input.update(touches, in: self, down: true)
-    }
-
-    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        input.update(touches, in: self, down: false)
-    }
-
-    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        input.update(touches, in: self, down: false)
-    }
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) { input.moved(touches, in: self) }
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) { input.ended(touches, in: self) }
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) { input.ended(touches, in: self) }
 }

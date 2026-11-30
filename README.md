@@ -22,9 +22,10 @@ After the first Pencil touch, fingers no longer move the cursor (palm rejection)
 - Playfield size, circle size, Droid hit windows, relax hit rule
 - Circles, sliders (head, ticks, repeats), basic spinners, score v1, accuracy, combo
 - Apple Pencil and multi-touch input, pause menu
+- Beatmap downloader (osu.direct): search, filters, preview, download and import
 
 ## Not ported or simplified
-- Online: login, score submission, leaderboards, multiplayer, downloader
+- Online: login, score submission, leaderboards, multiplayer, catboy.best mirror
 - Original song menu (a plain list for now), settings, results screen, HUD fonts and health bar
 - Mods other than relax, pp, replays, skins, storyboards, video
 - Note stacking, follow points, hit lock, custom/looping hitsounds, reverse arrows
@@ -37,3 +38,12 @@ After the first Pencil touch, fingers no longer move the cursor (palm rejection)
 3. Download the `OsuRelax-unsigned` artifact and unzip it to get the `.ipa`.
 4. Sign and install it with your own tool, for example Sideloadly or AltStore.
 If the build fails, download the `build-log` artifact.
+
+## Stage 2 (offline port)
+
+- Main menu: welcome intro, library music and background, music controls, settings, osu!direct/catboy downloader.
+- Song select: search, sort, favourites, difficulties, per-beatmap options (offset, favourite, delete), mods, local scores.
+- Gameplay: animated sliders, health and fail (NF/SD/PF), breaks, skip, pause, manual tapping when Relax is off, results screen.
+- Skins: import `.osk` in Settings; they apply to gameplay and results.
+- The workflow downloads `stb_vorbis.c` at build time so `.ogg` audio can be played.
+- Online (login, multiplayer) is still not implemented.

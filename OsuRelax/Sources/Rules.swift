@@ -6,7 +6,6 @@ struct HitWindow {
     var great: Double { 75 + 5 * (5 - od) }
     var ok: Double { 150 + 10 * (5 - od) }
     var meh: Double { 250 + 10 * (5 - od) }
-    static let miss: Double = 400
 
     func result(for offset: Double) -> Int {
         let e = abs(offset)
@@ -23,22 +22,38 @@ func droidScale(cs: Float) -> Float {
 /// Score, combo and accuracy, following StatisticV2.java (score v1).
 struct Score {
     let difficultyMultiplier: Float
+    let modMultiplier: Float
     private(set) var total = 0
     private(set) var combo = 0
     private(set) var maxCombo = 0
     private(set) var n300 = 0, n100 = 0, n50 = 0, misses = 0
 
-    init(map: Beatmap) {
-        difficultyMultiplier = 1 + min(map.od, 10) / 10 + min(map.hp, 10) / 10 + (min(map.cs, 17.62) - 3) / 4
+    init(difficulty: Difficulty, mods: Mods) {
+        difficultyMultiplier = 1 + min(difficulty.od, 10) / 10 + min(difficulty.hp, 10) / 10
+            + (min(difficulty.cs, 17.62) - 3) / 4
+        modMultiplier = Float(mods.multiplier)
     }
 
+    var notesJudged: Int { n300 + n100 + n50 + misses }
+
     var accuracy: Double {
-        let n = n300 + n100 + n50 + misses
+        let n = notesJudged
         return n == 0 ? 1 : Double(n300 * 6 + n100 * 2 + n50) / Double(6 * n)
     }
 
-    /// A judged circle, slider or spinner.
-    /// Sliders pass addsCombo: false because their points already counted.
+    /// Port of StatisticV2.getMark.
+    func mark(hiddenLike: Bool) -> String {
+        let n = Float(max(1, notesJudged))
+        if n100 == 0 && n50 == 0 && misses == 0 { return hiddenLike ? "XH" : "X" }
+        let r300 = Float(n300) / n, r50 = Float(n50) / n
+        if r300 > 0.9 && misses == 0 && r50 < 0.01 { return hiddenLike ? "SH" : "S" }
+        if r300 > 0.8 && misses == 0 || r300 > 0.9 { return "A" }
+        if r300 > 0.7 && misses == 0 || r300 > 0.8 { return "B" }
+        if r300 > 0.6 { return "C" }
+        return "D"
+    }
+
+    /// A judged circle, slider or spinner. Sliders pass addsCombo: false because their points already counted.
     mutating func judge(_ result: Int, addsCombo: Bool = true) {
         switch result {
         case 300: n300 += 1
@@ -59,6 +74,8 @@ struct Score {
         increment()
     }
 
+    mutating func bonus(_ value: Int) { total += value }
+
     mutating func breakCombo() { combo = 0 }
 
     private mutating func increment() {
@@ -67,7 +84,35 @@ struct Score {
     }
 
     private mutating func add(_ value: Int, scaled: Bool) {
-        let bonus = scaled ? Int(Float(value * combo) * difficultyMultiplier / 25) : 0
+        let bonus = scaled ? Int(Float(value * combo) * difficultyMultiplier * modMultiplier / 25) : 0
         if value + bonus > 0 { total += value + bonus }
+    }
+}
+
+/// Health bar: drains while playing, refills on hits.
+struct Health {
+    var value = 1.0
+    private let drainPerSecond: Double
+    private let missLoss: Double
+
+    init(hp: Float) {
+        drainPerSecond = 0.010 + 0.003 * Double(hp)
+        missLoss = 0.04 + 0.008 * Double(hp)
+    }
+
+    mutating func drain(ms: Double) { value = max(0, value - drainPerSecond * ms / 1000) }
+    mutating func add(_ amount: Double) { value = min(1, max(0, value + amount)) }
+
+    mutating func judge(_ result: Int) {
+        switch result {
+        case 300: add(0.045)
+        case 100: add(0.02)
+        case 50: add(0.008)
+        default: add(-missLoss)
+        }
+    }
+
+    mutating func sliderPoint(hit: Bool, value points: Int) {
+        if hit { add(points >= 30 ? 0.02 : 0.01) } else { add(points >= 30 ? -0.03 : -0.02) }
     }
 }

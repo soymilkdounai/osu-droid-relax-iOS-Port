@@ -24,6 +24,25 @@ struct BeatmapSet: Decodable {
     let beatmaps: [Difficulty]
 }
 
+enum Mirror: String, CaseIterable {
+    case osuDirect = "osu.direct", catboy = "catboy.best"
+
+    static var current: Mirror {
+        get { Mirror(rawValue: Settings.shared.string("mirror")) ?? .osuDirect }
+        set { Settings.shared.set(newValue.rawValue, "mirror") }
+    }
+
+    var searchURL: String { self == .osuDirect ? "https://osu.direct/api/v2/search" : "https://catboy.best/api/v2/search" }
+    var limitKey: String { self == .osuDirect ? "amount" : "limit" }
+    func downloadURL(_ id: Int) -> URL? {
+        URL(string: self == .osuDirect ? "https://osu.direct/api/d/\(id)" : "https://catboy.best/d/\(id)")
+    }
+    func previewURL(_ beatmapID: Int) -> URL? {
+        URL(string: self == .osuDirect ? "https://osu.direct/api/media/preview/\(beatmapID)"
+                                        : "https://catboy.best/preview/audio/\(beatmapID)")
+    }
+}
+
 private extension UIColor {
     convenience init(hex: Int) {
         self.init(red: CGFloat(hex >> 16 & 255) / 255, green: CGFloat(hex >> 8 & 255) / 255,
@@ -137,9 +156,21 @@ final class BeatmapDownloaderController: UIViewController, UICollectionViewDataS
         filtersButton.tintColor = .white
         filtersButton.showsMenuAsPrimaryAction = true
         updateFilterMenu()
-        let mirror = UILabel()
-        mirror.text = "osu.direct"
-        mirror.textColor = .white
+        let mirror = UIButton(type: .system)
+        mirror.setTitleColor(.white, for: .normal)
+        mirror.tintColor = .white
+        mirror.showsMenuAsPrimaryAction = true
+        func refreshMirror() {
+            mirror.setTitle("Mirror: \(Mirror.current.rawValue)", for: .normal)
+            mirror.menu = UIMenu(title: "Download mirror", children: Mirror.allCases.map { m in
+                UIAction(title: m.rawValue, state: m == Mirror.current ? .on : .off) { [weak self] _ in
+                    Mirror.current = m
+                    refreshMirror()
+                    self?.reload()
+                }
+            })
+        }
+        refreshMirror()
 
         let bar = UIStackView(arrangedSubviews: [back, searchBar, filtersButton, mirror])
         bar.spacing = 20
@@ -239,13 +270,13 @@ final class BeatmapDownloaderController: UIViewController, UICollectionViewDataS
         message.text = nil
         spinner.startAnimating()
 
-        var url = URLComponents(string: "https://osu.direct/api/v2/search")!
+        var url = URLComponents(string: Mirror.current.searchURL)!
         url.queryItems = [
             URLQueryItem(name: "sort", value: "\(sort.1):\(descending ? "desc" : "asc")"),
             URLQueryItem(name: "mode", value: "0"),
             URLQueryItem(name: "query", value: query),
             URLQueryItem(name: "offset", value: String(sets.count)),
-            URLQueryItem(name: "amount", value: String(Self.pageSize))
+            URLQueryItem(name: Mirror.current.limitKey, value: String(Self.pageSize))
         ]
         if let status { url.queryItems?.append(URLQueryItem(name: "status", value: String(status))) }
         let requested = generation
@@ -300,7 +331,7 @@ final class BeatmapDownloaderController: UIViewController, UICollectionViewDataS
         if previewID == set.id {
             previewID = nil
         } else if let id = set.beatmaps.first?.id,
-                  let url = URL(string: "https://osu.direct/api/media/preview/\(id)") {
+                  let url = Mirror.current.previewURL(id) {
             preview = AVPlayer(url: url)
             preview?.play()
             previewID = set.id
@@ -310,7 +341,7 @@ final class BeatmapDownloaderController: UIViewController, UICollectionViewDataS
 
     private func download(_ set: BeatmapSet) {
         guard !downloading.contains(set.id),
-              let url = URL(string: "https://osu.direct/api/d/\(set.id)") else { return }
+              let url = Mirror.current.downloadURL(set.id) else { return }
         downloading.insert(set.id)
         collection.reloadData()
         let unsafe = CharacterSet(charactersIn: "\"*/:<>?\\|")
@@ -329,6 +360,11 @@ final class BeatmapDownloaderController: UIViewController, UICollectionViewDataS
                     try FileManager.default.moveItem(at: temporary, to: archive)
                     defer { try? FileManager.default.removeItem(at: archive) }
                     try Library.importArchive(archive)
+                    // Keep the mirror's real star ratings next to the beatmaps.
+                    var stars: [String: Double] = [:]
+                    for d in set.beatmaps { stars[d.version] = d.difficultyRating }
+                    let folder = archive.deletingPathExtension().lastPathComponent
+                    Library.writeStars(folder: folder, stars: stars)
                 }.value
             } catch {
                 failure = error.localizedDescription

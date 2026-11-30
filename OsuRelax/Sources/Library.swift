@@ -1,7 +1,66 @@
 import Foundation
 import Compression
 
+struct DiffInfo: Codable {
+    var file: String
+    var version: String
+    var cs: Float, ar: Float, od: Float, hp: Float
+    var bpm: Double
+    var length: Double
+    var circles: Int, sliders: Int, spinners: Int
+    var stars: Double
+    var estimated: Bool
+    var audio: String
+    var background: String?
+    var previewTime: Double
+    var modified: Double
+}
+
+struct SetInfo: Codable {
+    var folder: String
+    var title: String, artist: String, titleUnicode: String, artistUnicode: String
+    var creator: String, tags: String
+    var setID: Int
+    var added: Double
+    var diffs: [DiffInfo]
+
+    var url: URL { Library.songs.appendingPathComponent(folder, isDirectory: true) }
+
+    func displayTitle(romanized: Bool = Settings.shared.romanized) -> String {
+        !romanized && !titleUnicode.isEmpty ? titleUnicode : title
+    }
+
+    func displayArtist(romanized: Bool = Settings.shared.romanized) -> String {
+        !romanized && !artistUnicode.isEmpty ? artistUnicode : artist
+    }
+
+    func fileURL(_ diff: DiffInfo) -> URL { url.appendingPathComponent(diff.file) }
+    func audioURL(_ diff: DiffInfo) -> URL { url.appendingPathComponent(diff.audio) }
+    func backgroundURL(_ diff: DiffInfo) -> URL? { diff.background.map { url.appendingPathComponent($0) } }
+
+    var maxStars: Double { diffs.map(\.stars).max() ?? 0 }
+
+    // Per-set options
+    var isFavorite: Bool {
+        get { (UserDefaults.standard.stringArray(forKey: "favorites") ?? []).contains(folder) }
+        nonmutating set {
+            var all = Set(UserDefaults.standard.stringArray(forKey: "favorites") ?? [])
+            if newValue { all.insert(folder) } else { all.remove(folder) }
+            UserDefaults.standard.set(Array(all), forKey: "favorites")
+        }
+    }
+
+    var offset: Int {
+        get { UserDefaults.standard.integer(forKey: "offset.\(folder)") }
+        nonmutating set { UserDefaults.standard.set(newValue, forKey: "offset.\(folder)") }
+    }
+}
+
 enum Library {
+    /// Sets found by the last scan, in no particular order.
+    private(set) static var sets: [SetInfo] = []
+    private(set) static var loaded = false
+
     static var songs: URL {
         let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Songs", isDirectory: true)
@@ -9,15 +68,104 @@ enum Library {
         return url
     }
 
-    static func beatmaps() -> [URL] {
+    private static var indexFile: URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("library-index.json")
+    }
+
+    static func clearCache() {
+        try? FileManager.default.removeItem(at: indexFile)
+        AudioLoader.clearCache()
+    }
+
+    /// Rescans in the background and calls `done` on the main thread.
+    static func reload(done: (() -> Void)? = nil) {
+        Task.detached(priority: .userInitiated) {
+            let result = Library.scan()
+            await MainActor.run {
+                Library.sets = result
+                Library.loaded = true
+                done?()
+            }
+        }
+    }
+
+    static func ensureLoaded(_ done: @escaping () -> Void) {
+        if loaded { done() } else { reload(done: done) }
+    }
+
+    static func beatmapURLs() -> [URL] {
         let all = FileManager.default.enumerator(at: songs, includingPropertiesForKeys: nil)?.allObjects as? [URL] ?? []
         return all.filter { $0.pathExtension.lowercased() == "osu" }
-            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
     }
 
     static func importArchive(_ archive: URL) throws {
         let folder = songs.appendingPathComponent(archive.deletingPathExtension().lastPathComponent, isDirectory: true)
         try Zip.extract(archive, to: folder)
+    }
+
+    static func delete(_ set: SetInfo) {
+        try? FileManager.default.removeItem(at: set.url)
+        sets.removeAll { $0.folder == set.folder }
+        try? FileManager.default.removeItem(at: indexFile)
+    }
+
+    /// Star ratings fetched from the download mirror, saved next to the beatmaps.
+    static func writeStars(folder: String, stars: [String: Double]) {
+        let file = songs.appendingPathComponent(folder).appendingPathComponent("odrx-meta.json")
+        try? JSONEncoder().encode(stars).write(to: file)
+    }
+
+    private static func scan() -> [SetInfo] {
+        let fm = FileManager.default
+        let cached: [String: SetInfo] = {
+            guard let data = try? Data(contentsOf: indexFile),
+                  let list = try? JSONDecoder().decode([SetInfo].self, from: data) else { return [:] }
+            return Dictionary(list.map { ($0.folder, $0) }, uniquingKeysWith: { a, _ in a })
+        }()
+
+        var result: [SetInfo] = []
+        let folders = (try? fm.contentsOfDirectory(at: songs, includingPropertiesForKeys: [.creationDateKey, .isDirectoryKey])) ?? []
+        for folder in folders {
+            guard (try? folder.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true else { continue }
+            let name = folder.lastPathComponent
+            let stars = (try? JSONDecoder().decode([String: Double].self,
+                         from: Data(contentsOf: folder.appendingPathComponent("odrx-meta.json")))) ?? [:]
+            let files = ((try? fm.contentsOfDirectory(atPath: folder.path)) ?? []).filter { $0.lowercased().hasSuffix(".osu") }
+            var diffs: [DiffInfo] = []
+            var meta: Beatmap?
+            for file in files {
+                let url = folder.appendingPathComponent(file)
+                let modified = ((try? fm.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+                if let old = cached[name]?.diffs.first(where: { $0.file == file && $0.modified == modified }) {
+                    diffs.append(old)
+                    continue
+                }
+                guard let map = try? Beatmap.load(url) else { continue }
+                meta = map
+                let known = stars[map.version]
+                diffs.append(DiffInfo(
+                    file: file, version: map.version, cs: map.cs, ar: map.ar, od: map.od, hp: map.hp,
+                    bpm: map.bpm.rounded(), length: map.length,
+                    circles: map.objects.filter { !$0.isSlider && !$0.isSpinner }.count,
+                    sliders: map.objects.filter(\.isSlider).count, spinners: map.objects.filter(\.isSpinner).count,
+                    stars: known ?? map.estimatedStars(), estimated: known == nil,
+                    audio: map.audioFile, background: map.background, previewTime: map.previewTime, modified: modified))
+            }
+            guard !diffs.isEmpty else { continue }
+            diffs.sort { $0.stars < $1.stars }
+            let created = ((try? folder.resourceValues(forKeys: [.creationDateKey]))?.creationDate ?? Date()).timeIntervalSince1970
+            if let meta {
+                result.append(SetInfo(folder: name, title: meta.title, artist: meta.artist,
+                                      titleUnicode: meta.titleUnicode, artistUnicode: meta.artistUnicode,
+                                      creator: meta.creator, tags: meta.tags, setID: meta.setID,
+                                      added: created, diffs: diffs))
+            } else if var old = cached[name] {
+                old.diffs = diffs
+                result.append(old)
+            }
+        }
+        try? JSONEncoder().encode(result).write(to: indexFile)
+        return result
     }
 }
 
@@ -27,7 +175,7 @@ enum Zip {
         let errorDescription: String? = "The archive is damaged or uses an unsupported ZIP feature."
     }
 
-    private static let maxEntrySize = 300 * 1024 * 1024
+    private static let maxEntrySize = 600 * 1024 * 1024
 
     static func extract(_ archive: URL, to folder: URL) throws {
         let data = [UInt8](try Data(contentsOf: archive))

@@ -66,6 +66,16 @@ struct SliderPath {
                        y: points[low].y + (points[high].y - points[low].y) * f)
     }
 
+    /// Polyline between two progress values (0...1), for snaking in and out.
+    func points(from start: Double, to end: Double) -> [CGPoint] {
+        guard points.count > 1, let total = distances.last, end > start else { return [] }
+        let a = CGFloat(start) * total, b = CGFloat(end) * total
+        var result = [position(at: start)]
+        for i in 0..<points.count where distances[i] > a && distances[i] < b { result.append(points[i]) }
+        result.append(position(at: end))
+        return result
+    }
+
     private static func bezier(_ c: [CGPoint]) -> [CGPoint] {
         guard c.count > 1 else { return c }
         let steps = min(500, max(20, c.count * 20))

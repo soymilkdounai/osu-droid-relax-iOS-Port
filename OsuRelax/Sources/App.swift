@@ -26,14 +26,16 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options: UIScene.ConnectionOptions) {
         guard let windowScene = scene as? UIWindowScene else { return }
         let window = UIWindow(windowScene: windowScene)
-        window.rootViewController = GameViewController()
+        let host = GameViewController()
+        Router.shared.host = host
+        window.rootViewController = host
         window.makeKeyAndVisible()
         self.window = window
     }
 }
 
 final class GameViewController: UIViewController {
-    private var skView: SKView { view as! SKView }
+    var skView: SKView { view as! SKView }
 
     override func loadView() {
         let v = SKView()
@@ -48,7 +50,8 @@ final class GameViewController: UIViewController {
         guard skView.scene == nil, view.bounds.width > view.bounds.height else { return }
         // Same virtual resolution as Android: 1280 wide, height follows the screen.
         let size = CGSize(width: 1280, height: (1280 * view.bounds.height / view.bounds.width).rounded())
-        skView.presentScene(MainMenuScene(size: size))
+        Router.shared.sceneSize = size
+        Router.shared.showMenu(intro: true)
     }
 
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .landscape }
