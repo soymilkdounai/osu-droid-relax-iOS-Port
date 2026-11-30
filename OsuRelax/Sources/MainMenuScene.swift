@@ -15,6 +15,8 @@ final class MainMenuScene: SKScene {
     private var musicButtons: [String: SKSpriteNode] = [:]
     private var shownBackground: String?
     private var introDone = false
+    private var idle: TimeInterval = 0
+    private var lastUpdate: TimeInterval = 0
 
     override func didMove(to view: SKView) {
         guard children.isEmpty else { return }
@@ -142,14 +144,15 @@ final class MainMenuScene: SKScene {
         logo.removeAction(forKey: "pulse")
         guard bpm > 30 else { return }
         let beat = 60 / min(bpm, 300)
-        let pulse = SKAction.sequence([.scale(to: 1.03, duration: beat * 0.1),
-                                       .scale(to: 1.0, duration: beat * 0.9)])
-        logo.run(.repeatForever(pulse), withKey: "pulse")
+        let up = SKAction.scale(to: 1.07, duration: beat * 0.9)
+        let down = SKAction.scale(to: 1, duration: beat * 0.07)
+        logo.run(.repeatForever(.sequence([up, down, .wait(forDuration: beat * 0.03)])), withKey: "pulse")
     }
 
     // MARK: layout helpers
 
-    private var buttonX: CGFloat { size.width / 2 + 270 - size.width / 2.5 + 293 }
+    /// Centre x of the open buttons: Android's left edge plus half the sprite, nudged right so the text clears the logo's rim.
+    private var buttonX: CGFloat { size.width / 2 + 270 - size.width / 2.5 + 293 + 46 * size.width / 1024 }
 
     private func applyTextures() {
         let names = secondMenu ? ["solo", "multi", "back"] : ["play", "options", "exit"]
@@ -189,8 +192,10 @@ final class MainMenuScene: SKScene {
         musicButtons["music_pause"]?.isHidden = true
         nowPlaying.fontSize = 20
         nowPlaying.horizontalAlignmentMode = .right
-        nowPlaying.position = CGPoint(x: size.width - 20, y: size.height - 86)
-        nowPlaying.zPosition = 20
+        nowPlaying.verticalAlignmentMode = .center
+        nowPlaying.numberOfLines = 1
+        nowPlaying.position = CGPoint(x: size.width - 20, y: size.height - 90)
+        nowPlaying.zPosition = 21
         addChild(nowPlaying)
     }
 
@@ -198,6 +203,7 @@ final class MainMenuScene: SKScene {
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard introDone, showsMenu, let p = touches.first?.location(in: self) else { return }
+        idle = 0
         let tapped = nodes(at: p).compactMap(\.name)
         if tapped.contains("downloader") {
             Sounds.shared.play("menuhit")
@@ -226,18 +232,71 @@ final class MainMenuScene: SKScene {
             }
         } else if hypot(p.x - logo.position.x, p.y - logo.position.y) <= logo.size.width / 2 {
             Sounds.shared.play("menuhit")
-            expanded.toggle()
-            let move = SKAction.moveTo(x: expanded ? size.width / 3 : size.width / 2, duration: 0.3)
-            move.timingMode = .easeOut
-            logo.run(move)
+            setExpanded(!expanded)
+        }
+    }
+
+    // MARK: menu animation (timings and easings from MainScene.java)
+
+    private static func expoOut(_ t: Float) -> Float { t >= 1 ? 1 : 1 - powf(2, -10 * t) }
+
+    private static func elasticOut(_ t: Float) -> Float {
+        if t <= 0 { return 0 }
+        if t >= 1 { return 1 }
+        return powf(2, -10 * t) * sinf((t * 10 - 0.75) * (2 * .pi / 3)) + 1
+    }
+
+    private static func bounceOut(_ t: Float) -> Float {
+        let n: Float = 7.5625, d: Float = 2.75
+        if t < 1 / d { return n * t * t }
+        if t < 2 / d { let u = t - 1.5 / d; return n * u * u + 0.75 }
+        if t < 2.5 / d { let u = t - 2.25 / d; return n * u * u + 0.9375 }
+        let u = t - 2.625 / d
+        return n * u * u + 0.984375
+    }
+
+    private func setExpanded(_ on: Bool) {
+        guard on != expanded else { return }
+        expanded = on
+        idle = 0
+        logo.removeAction(forKey: "move")
+        if on {
+            let move = SKAction.moveTo(x: size.width / 3, duration: 0.3)
+            move.timingFunction = Self.expoOut
+            logo.run(move, withKey: "move")
             for button in buttons {
                 button.removeAllActions()
-                if expanded { button.position.x = buttonX - 100 }
-                let slide = SKAction.moveTo(x: expanded ? buttonX : buttonX - 50, duration: expanded ? 0.5 : 0.3)
-                slide.timingMode = .easeOut
-                button.run(.group([slide, .fadeAlpha(to: expanded ? 0.9 : 0, duration: 0.3)]))
+                button.position.x = buttonX - 100
+                button.alpha = 0
+                let slide = SKAction.moveTo(x: buttonX, duration: 0.5)
+                slide.timingFunction = Self.elasticOut
+                let fade = SKAction.fadeAlpha(to: 0.9, duration: 0.5)
+                fade.timingMode = .easeOut
+                button.run(.group([slide, fade]))
             }
-            if !expanded { secondMenu = false; applyTextures() }
+        } else {
+            secondMenu = false
+            applyTextures()
+            let move = SKAction.moveTo(x: size.width / 2, duration: 1)
+            move.timingFunction = Self.bounceOut
+            logo.run(move, withKey: "move")
+            for button in buttons {
+                button.removeAllActions()
+                let slide = SKAction.moveTo(x: buttonX - 50, duration: 1)
+                slide.timingFunction = Self.expoOut
+                let fade = SKAction.fadeOut(withDuration: 1)
+                fade.timingFunction = Self.expoOut
+                button.run(.group([slide, fade]))
+            }
+        }
+    }
+
+    override func update(_ currentTime: TimeInterval) {
+        let dt = lastUpdate == 0 ? 0 : min(0.1, currentTime - lastUpdate)
+        lastUpdate = currentTime
+        if expanded {
+            idle += dt
+            if idle > 10 { setExpanded(false) }
         }
     }
 

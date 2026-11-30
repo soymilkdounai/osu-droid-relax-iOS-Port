@@ -92,7 +92,7 @@ enum Assets {
         var texture = SKTexture()
         var size = builtInSize(name)
         if let url = customFile(name), let image = UIImage(contentsOfFile: url.path), let cg = image.cgImage {
-            texture = SKTexture(cgImage: cg)
+            texture = SKTexture(cgImage: normalized(cg))
             let px = CGSize(width: cg.width, height: cg.height)
             if let base = size {
                 size = CGSize(width: base.width, height: base.width * px.height / px.width)
@@ -106,6 +106,19 @@ enum Assets {
         textures[name] = texture
         sizes[name] = size ?? .zero
         return texture
+    }
+
+    /// Redraws any skin image as plain 8-bit RGBA (capped at 2048 px), so odd PNG formats cannot render blank.
+    private static func normalized(_ cg: CGImage) -> CGImage {
+        let maxSide: CGFloat = 2048
+        let f = min(1, maxSide / CGFloat(max(cg.width, cg.height)))
+        let w = max(1, Int(CGFloat(cg.width) * f)), h = max(1, Int(CGFloat(cg.height) * f))
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return cg }
+        ctx.interpolationQuality = .high
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return ctx.makeImage() ?? cg
     }
 
     /// Size in scene units of the (possibly customised) image.

@@ -845,7 +845,10 @@ final class GameScene: SKScene {
         items += ["pause-retry", "pause-back"]
         let gap = min(150, size.height / CGFloat(items.count + 1))
         for (i, name) in items.enumerated() {
-            let button = Assets.sprite(name)
+            var button = Assets.sprite(name)
+            if button.size.width < 8 || button.size.height < 8 || button.texture?.size().width ?? 0 < 2 {
+                button = SKSpriteNode(texture: SKTexture(imageNamed: name), size: CGSize(width: 380, height: 113))
+            }
             button.name = name
             button.zPosition = 1
             button.position = CGPoint(x: size.width / 2, y: size.height / 2 + gap * (CGFloat(items.count - 1) / 2 - CGFloat(i)))

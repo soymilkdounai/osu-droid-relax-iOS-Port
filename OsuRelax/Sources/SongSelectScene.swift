@@ -118,7 +118,7 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
         back.zPosition = 30
         addChild(back)
 
-        var x = back.size.width * k * 1.1 + 14 * k
+        var x = back.frame.width + 8 * k
         for (name, over) in [("selection-mods", "selection-mods-over"), ("selection-options", "selection-options-over"),
                              ("selection-random", "selection-random-over")] {
             let button = Assets.sprite(name)
@@ -129,16 +129,16 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
             button.position = CGPoint(x: x, y: 0)
             button.zPosition = 30
             addChild(button)
-            x += button.size.width * k * 1.5 + 6 * k
+            x += button.frame.width + 2 * k
         }
         modsLabel.fontSize = 16
         modsLabel.fontColor = UIColor(red: 1, green: 0.6, blue: 0.85, alpha: 1)
         modsLabel.horizontalAlignmentMode = .left
-        modsLabel.position = CGPoint(x: back.size.width * k * 1.1 + 14 * k, y: 120 * k)
+        modsLabel.position = CGPoint(x: back.frame.width + 8 * k, y: 114 * k)
         modsLabel.zPosition = 30
         addChild(modsLabel)
 
-        scoreNode.position = CGPoint(x: x + 12 * k, y: 0)
+        scoreNode.position = CGPoint(x: x + 14 * k, y: 0)
         scoreNode.zPosition = 30
         addChild(scoreNode)
         updateModsLabel()
@@ -305,6 +305,7 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
         let scores = ScoreStore.scores(for: "\(set.folder)/\(d.file)")
         let width = size.width * 0.34 / max(0.01, 1)
         let panel = SKShapeNode(rect: CGRect(x: 0, y: 0, width: width, height: 118 * k), cornerRadius: 6)
+        panel.zPosition = 0
         panel.fillColor = UIColor(white: 0.12, alpha: 0.85)
         panel.strokeColor = UIColor(white: 1, alpha: 0.15)
         scoreNode.addChild(panel)
@@ -314,6 +315,7 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
             none.fontSize = 17
             none.fontColor = UIColor(white: 1, alpha: 0.7)
             none.position = CGPoint(x: width / 2, y: 50 * k)
+            none.zPosition = 1
             scoreNode.addChild(none)
             return
         }
@@ -322,6 +324,7 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
             let mark = Assets.sprite("ranking-\(s.mark)-small")
             mark.position = CGPoint(x: 26, y: y)
             mark.setScale(0.8)
+            mark.zPosition = 1
             scoreNode.addChild(mark)
             let line = SKLabelNode(fontNamed: "HelveticaNeue-Medium")
             line.text = String(format: "%d   %.2f%%   %dx   %@", s.score, s.accuracy * 100, s.maxCombo,
@@ -330,6 +333,7 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
             line.horizontalAlignmentMode = .left
             line.verticalAlignmentMode = .center
             line.position = CGPoint(x: 52, y: y)
+            line.zPosition = 1
             scoreNode.addChild(line)
         }
     }
@@ -340,13 +344,21 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
 
     // MARK: list drawing
 
+    private func fitted(_ text: String, fontSize: CGFloat) -> String {
+        let limit = max(8, Int(itemW * 0.62 / (fontSize * 0.52)))
+        return text.count > limit ? String(text.prefix(limit - 1)) + "\u{2026}" : text
+    }
+
     private func makeRow(_ index: Int) -> SKNode {
         let node = SKNode()
+        node.zPosition = -CGFloat(index) * 0.01
+        let skinned = Assets.hasCustom("menu-button-background")
         let bg = Assets.sprite("menu-button-background")
         bg.size = CGSize(width: itemW, height: itemH)
         bg.name = "row\(index)"
+        bg.zPosition = 0
         bg.color = .white
-        bg.colorBlendFactor = 1
+        bg.colorBlendFactor = skinned ? 0 : 1
         node.addChild(bg)
 
         let left = -itemW / 2 + itemW * 0.055
@@ -357,25 +369,30 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
         case let .set(set):
             title = (set.isFavorite ? "\u{2605} " : "") + "\(set.displayArtist()) - \(set.displayTitle())"
             subtitle = "Creator: \(set.creator)"
-            bg.color = UIColor(red: 0.96, green: 0.58, blue: 0.08, alpha: 1)
+            if !skinned { bg.color = UIColor(red: 0.96, green: 0.58, blue: 0.08, alpha: 1) }
+            bg.alpha = set.folder == selectedSet?.folder ? 1 : 0.85
         case let .diff(_, diff):
             title = "\(diff.version) (\(selectedSet?.creator ?? ""))"
             stars = diff.stars
             let selected = diff.file == selectedDiff?.file
-            bg.color = selected ? .white : UIColor(red: 0.1, green: 0.1, blue: 0.85, alpha: 1)
-            textColour = selected ? .black : .white
+            if skinned {
+                bg.alpha = selected ? 1 : 0.7
+            } else {
+                bg.color = selected ? .white : UIColor(red: 0.1, green: 0.1, blue: 0.85, alpha: 1)
+                textColour = selected ? .black : .white
+            }
         }
+        let titleSize = itemH * 0.27
         let titleLabel = SKLabelNode(fontNamed: "HelveticaNeue-Medium")
-        titleLabel.text = title
-        titleLabel.fontSize = itemH * 0.27
+        titleLabel.text = fitted(title, fontSize: titleSize)
+        titleLabel.fontSize = titleSize
         titleLabel.fontColor = textColour
         titleLabel.horizontalAlignmentMode = .left
         titleLabel.verticalAlignmentMode = .center
-        titleLabel.numberOfLines = 1
-        titleLabel.lineBreakMode = .byTruncatingTail
-        titleLabel.preferredMaxLayoutWidth = itemW * 0.78
         titleLabel.position = CGPoint(x: left, y: itemH * 0.17)
+        titleLabel.zPosition = 1
         node.addChild(titleLabel)
+        if skinned { addShadow(to: titleLabel, in: node) }
 
         if let stars {
             let full = Int(stars)
@@ -384,23 +401,42 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
                 let fraction = i < full ? 1 : CGFloat(stars - Double(full))
                 guard fraction > 0.05 else { continue }
                 star.setScale(itemH * 0.0085 * (0.35 + 0.65 * fraction))
-                star.colorBlendFactor = 1
-                star.color = textColour == .black ? UIColor(white: 0.3, alpha: 1) : .white
+                if !skinned {
+                    star.colorBlendFactor = 1
+                    star.color = textColour == .black ? UIColor(white: 0.3, alpha: 1) : .white
+                }
                 star.position = CGPoint(x: left + itemH * 0.18 + CGFloat(i) * itemH * 0.33, y: -itemH * 0.2)
+                star.zPosition = 1
                 node.addChild(star)
             }
         } else {
+            let subSize = itemH * 0.22
             let sub = SKLabelNode(fontNamed: "HelveticaNeue")
-            sub.text = subtitle
-            sub.fontSize = itemH * 0.22
+            sub.text = fitted(subtitle, fontSize: subSize)
+            sub.fontSize = subSize
             sub.fontColor = textColour
             sub.horizontalAlignmentMode = .left
             sub.verticalAlignmentMode = .center
             sub.position = CGPoint(x: left, y: -itemH * 0.2)
+            sub.zPosition = 1
             node.addChild(sub)
+            if skinned { addShadow(to: sub, in: node) }
         }
         list.addChild(node)
         return node
+    }
+
+    /// Dark copy behind a label, so text stays readable on busy skin artwork.
+    private func addShadow(to label: SKLabelNode, in node: SKNode) {
+        let shadow = SKLabelNode(fontNamed: label.fontName)
+        shadow.text = label.text
+        shadow.fontSize = label.fontSize
+        shadow.fontColor = UIColor(white: 0, alpha: 0.8)
+        shadow.horizontalAlignmentMode = label.horizontalAlignmentMode
+        shadow.verticalAlignmentMode = label.verticalAlignmentMode
+        shadow.position = CGPoint(x: label.position.x + 1.5, y: label.position.y - 1.5)
+        shadow.zPosition = 0.5
+        node.addChild(shadow)
     }
 
     private func layoutRows() {
