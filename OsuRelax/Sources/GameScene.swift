@@ -315,7 +315,7 @@ final class GameScene: SKScene {
                     : [UIColor(red: 0, green: 0.79, blue: 0, alpha: 1), UIColor(red: 0.07, green: 0.49, blue: 1, alpha: 1),
                        UIColor(red: 0.95, green: 0.09, blue: 0.22, alpha: 1), UIColor(red: 1, green: 0.75, blue: 0, alpha: 1)]))
             let node = ObjectNode(object: object, color: palette[object.comboColor % palette.count],
-                                  scale: objectScale, preempt: preempt, hidden: mods.has(.hidden),
+                                  scale: objectScale, preempt: preempt, hiddenMod: mods.has(.hidden),
                                   firstObject: nextObject == 0, cfg: cfg, fieldHeight: size.height,
                                   convert: converter(for: object))
             node.zPosition = 100 - CGFloat(nextObject % 5000) * 0.01

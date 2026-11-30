@@ -20,7 +20,7 @@ final class ObjectNode: SKNode {
     let object: HitObject
     let preempt: Double
     let scale: CGFloat
-    let hidden: Bool
+    let hiddenMod: Bool
     let cfg: GameSettings
     let convert: (CGPoint) -> CGPoint
 
@@ -55,12 +55,12 @@ final class ObjectNode: SKNode {
     var lastAngle: [ObjectIdentifier: CGFloat] = [:]
     var bonusSpins = 0
 
-    init(object: HitObject, color: UIColor, scale: CGFloat, preempt: Double, hidden: Bool, firstObject: Bool,
+    init(object: HitObject, color: UIColor, scale: CGFloat, preempt: Double, hiddenMod: Bool, firstObject: Bool,
          cfg: GameSettings, fieldHeight: CGFloat, convert: @escaping (CGPoint) -> CGPoint) {
         self.object = object
         self.scale = scale
         self.preempt = preempt
-        self.hidden = hidden
+        self.hiddenMod = hiddenMod
         self.cfg = cfg
         self.convert = convert
         super.init()
@@ -121,7 +121,7 @@ final class ObjectNode: SKNode {
         approach.position = head.position
         approach.zPosition = 0.004
         approach.setScale(scale * 3)
-        if hidden && !(firstObject && cfg.firstApproach) { approach.isHidden = true }
+        if hiddenMod && !(firstObject && cfg.firstApproach) { approach.isHidden = true }
         addChild(approach)
     }
 
@@ -203,10 +203,10 @@ final class ObjectNode: SKNode {
 
     func refresh(now: Double) {
         let t = now - (object.time - preempt)
-        let fadeIn = hidden ? preempt * 0.4 : min(400, preempt * 0.66)
+        let fadeIn = hiddenMod ? preempt * 0.4 : min(400, preempt * 0.66)
         alpha = CGFloat(min(1, max(0, t / fadeIn)))
 
-        if hidden, object.kind.isCircleLike {
+        if hiddenMod, !object.isSpinner {
             let fadeOut = preempt * 0.3
             let factor = t < fadeIn ? 1 : max(0, 1 - (t - fadeIn) / fadeOut)
             head.alpha = CGFloat(factor)
@@ -238,7 +238,7 @@ final class ObjectNode: SKNode {
                 border?.path = shape
                 track?.path = shape
             }
-            if hidden, now > object.time {
+            if hiddenMod, now > object.time {
                 let fade = CGFloat(max(0, 1 - (now - object.time) / max(1, object.endTime - object.time)))
                 border?.alpha = fade
                 track?.alpha = fade
