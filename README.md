@@ -1,7 +1,7 @@
 # osu!droid relax port for iOS 
 
 
-A port of the osu!droid relax client, made to support iOS devices.
+A fully offline port of the osu!droid relax client, made to support iOS devices. All of your data is saved locally, and (sadly) no multiplayer and online leaderboard support
 
 # Download the client here!
 
