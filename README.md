@@ -32,7 +32,7 @@ A fully offline port of the osu!droid relax client, made to support iOS devices.
 ## Notice
 
 - This port is partially AI assisted using Claude. If you don't like the use of it here, you have the right to not install it. No one is forcing you to.
-- Some skins may have issues/bugs (I've been trying to fix them but I just cant, apologies)
+- Some skins may have issues/bugs, if so, try changing the way the client sizes images in skins, or adjusting your resolution (both can be done in settings)
 
 # Thanks
 

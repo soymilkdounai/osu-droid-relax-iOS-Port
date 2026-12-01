@@ -11,7 +11,7 @@ final class Settings {
         "displayPlayfieldBorder": false, "hideInGameUI": false, "fps": true, "displayScoreStatistics": true,
         "showfirstapproachcircle": false, "useCustomColors": false,
         "combo1": 0x00CA00, "combo2": 0x127CFF, "combo3": 0xF21839, "combo4": 0xFFC000,
-        "showcursor": true, "cursortrail": true, "cursorSize": 50, "snakingInSliders": true, "snakingOutSliders": true,
+        "showcursor": true, "resolution": "native", "cursortrail": true, "cursorSize": 50, "snakingInSliders": true, "snakingOutSliders": true,
         "animateFollowCircle": true, "animateComboText": true, "hitlighting": false,
         "palmRejection": false, "vibrationCircle": false, "vibrationSlider": false, "vibrationSpinner": false,
         "seekBarVibrateIntensity": 127, "forceromanized": false,
