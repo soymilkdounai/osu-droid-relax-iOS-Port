@@ -49,6 +49,7 @@ final class MainMenuScene: SKScene {
         addCredit()
         Sounds.shared.preload(["menuhit", "welcome", "welcome_piano", "seeya"])
 
+        watchPreviewSetting()
         MusicPlayer.shared.listen(self) { [weak self] in self?.musicChanged() }
         observer = NotificationCenter.default.addObserver(forName: .libraryChanged, object: nil, queue: .main) { [weak self] _ in
             guard let self, self.introDone else { return }
@@ -67,7 +68,30 @@ final class MainMenuScene: SKScene {
 
     private var observer: NSObjectProtocol?
 
+    private var defaultsObserver: NSObjectProtocol?
+    private var lastPreviewSetting = Settings.shared.bool("musicpreview")
+
+    /// Reacts at once when "Play song preview in the menu" is flipped in Settings.
+    private func watchPreviewSetting() {
+        lastPreviewSetting = Settings.shared.bool("musicpreview")
+        defaultsObserver = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self, self.introDone else { return }
+            let now = Settings.shared.bool("musicpreview")
+            guard now != self.lastPreviewSetting else { return }
+            self.lastPreviewSetting = now
+            let music = MusicPlayer.shared
+            if now {
+                music.userStopped = false
+                if music.set == nil { music.playRandom(avoiding: false) } else { music.restore() }
+            } else {
+                music.silence()
+            }
+            self.musicChanged()
+        }
+    }
+
     override func willMove(from view: SKView) {
+        if let defaultsObserver { NotificationCenter.default.removeObserver(defaultsObserver) }
         MusicPlayer.shared.stopListening(self)
         if let observer { NotificationCenter.default.removeObserver(observer) }
     }
