@@ -61,9 +61,6 @@ final class SettingsController: UITableViewController, UIDocumentPickerDelegate,
                 .toggle("Animate follow circle", "animateFollowCircle"),
                 .toggle("Animate combo text", "animateComboText"),
                 .toggle("Hit lighting", "hitlighting")]),
-            ("Display", [
-                .action("Resolution", RenderResolution.currentTitle) { [weak self] in self?.chooseResolution() },
-                .info("Lower resolutions draw fewer pixels, which can help performance on older devices. The layout stays the same.")]),
             ("Input", [
                 .toggle("Show cursor", "showcursor"),
                 .toggle("Show cursor trail", "cursortrail"),
@@ -100,23 +97,6 @@ final class SettingsController: UITableViewController, UIDocumentPickerDelegate,
     }
 
     // MARK: skins
-
-    private func chooseResolution() {
-        let sheet = UIAlertController(title: "Resolution", message: nil, preferredStyle: .actionSheet)
-        for preset in RenderResolution.presets {
-            let title = preset.longSide == 0 ? RenderResolution.nativeDescription + " (Default)" : preset.title
-            sheet.addAction(UIAlertAction(title: title, style: .default) { [weak self] _ in
-                Settings.shared.set(preset.key, "resolution")
-                NotificationCenter.default.post(name: .renderResolutionChanged, object: nil)
-                self?.build()
-                self?.tableView.reloadData()
-            })
-        }
-        sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel))
-        sheet.popoverPresentationController?.sourceView = view
-        sheet.popoverPresentationController?.sourceRect = CGRect(x: view.bounds.midX, y: view.bounds.midY, width: 1, height: 1)
-        present(sheet, animated: true)
-    }
 
     private func chooseSkinScaling() {
         let sheet = UIAlertController(title: "Skin image sizing",
