@@ -70,6 +70,7 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
         buildBottom()
         buildToolbar()
 
+        MusicPlayer.shared.songSelectActive = true
         MusicPlayer.shared.listen(self) { [weak self] in self?.musicChanged() }
         Library.ensureLoaded { [weak self] in self?.loaded() }
         observer = NotificationCenter.default.addObserver(forName: .libraryChanged, object: nil, queue: .main) { [weak self] _ in

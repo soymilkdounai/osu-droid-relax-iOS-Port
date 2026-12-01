@@ -126,11 +126,13 @@ final class GameScene: SKScene {
             backgroundNode = bg
         }
         if cfg.border {
-            let rect = CGRect(x: size.width / 2 - 256 * fieldScale, y: size.height / 2 - 192 * fieldScale,
-                              width: 512 * fieldScale, height: 384 * fieldScale)
+            // Like the Android client: the whole screen frame, scaled down by the playfield size.
+            let w = size.width * cfg.playfield, h = size.height * cfg.playfield
+            let rect = CGRect(x: size.width / 2 - w / 2, y: size.height / 2 - h / 2, width: w, height: h)
             let border = SKShapeNode(rect: rect)
-            border.strokeColor = UIColor(white: 1, alpha: 0.4)
-            border.lineWidth = 2
+            let brightness = 1 - cfg.dim
+            border.strokeColor = UIColor(white: 1, alpha: 0.2 + 0.6 * brightness)
+            border.lineWidth = max(2, 5 * cfg.playfield)
             border.zPosition = -50
             addChild(border)
         }
@@ -229,7 +231,8 @@ final class GameScene: SKScene {
         pause.alpha = 0.5
         hud.addChild(pause)
 
-        hud.isHidden = cfg.hideUI
+        // "Hide in-game UI" hides everything except the pause button, so you can still pause.
+        for child in hud.children where child !== pause { child.isHidden = cfg.hideUI }
         refreshHUD(force: true)
     }
 

@@ -28,6 +28,17 @@ final class MusicPlayer: NSObject, AVAudioPlayerDelegate {
 
     private var token = 0
 
+    /// Song select always plays the selected song, even when the main-menu preview setting is off.
+    var songSelectActive = false
+
+    /// Used by the main menu when previews are off: stop sound but keep the remembered song.
+    func silence() {
+        token += 1
+        player?.stop()
+        player = nil
+        onChange?()
+    }
+
     var isPlaying: Bool { player?.isPlaying ?? false }
 
     func play(set: SetInfo, diff: DiffInfo, forceRestart: Bool = false) {
@@ -45,8 +56,10 @@ final class MusicPlayer: NSObject, AVAudioPlayerDelegate {
         userStopped = false
         onChange?()
 
+        // With "Play song preview in the menu" off, menus stay silent.
+        guard Settings.shared.bool("musicpreview") || songSelectActive else { return }
         let url = set.audioURL(diff)
-        let preview = Settings.shared.bool("musicpreview")
+        let preview = true
         Task { [weak self] in
             guard let playable = await AudioLoader.playable(url), let self, mine == self.token else { return }
             guard let p = try? AVAudioPlayer(contentsOf: playable) else { return }

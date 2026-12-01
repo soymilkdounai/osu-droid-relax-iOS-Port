@@ -112,6 +112,8 @@ final class MainMenuScene: SKScene {
             guard let self else { return }
             let music = MusicPlayer.shared
             music.listen(self) { [weak self] in self?.musicChanged() }
+            music.songSelectActive = false
+            if !Settings.shared.bool("musicpreview") { music.silence(); self.musicChanged(); return }
             if music.set == nil, !music.userStopped { music.playRandom(avoiding: false) } else { music.restore() }
             self.musicChanged()
         }
@@ -119,11 +121,12 @@ final class MainMenuScene: SKScene {
 
     private func musicChanged() {
         let music = MusicPlayer.shared
-        if let set = music.set, let diff = music.diff {
+        if Settings.shared.bool("musicpreview"), let set = music.set, let diff = music.diff {
             nowPlaying.text = "\(set.displayArtist()) - \(set.displayTitle())"
             setBackground(set.backgroundURL(diff))
             pulse(bpm: diff.bpm)
         } else {
+            setBackground(nil)
             nowPlaying.text = ""
         }
         musicButtons["music_play"]?.isHidden = music.isPlaying
