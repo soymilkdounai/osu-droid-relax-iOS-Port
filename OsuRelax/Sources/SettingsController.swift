@@ -63,6 +63,7 @@ final class SettingsController: UITableViewController, UIDocumentPickerDelegate,
                 .toggle("Hit lighting", "hitlighting")]),
             ("Input", [
                 .toggle("Show cursor", "showcursor"),
+                .toggle("Show cursor trail", "cursortrail"),
                 .slider("Cursor size", "cursorSize", 25, 200, "%"),
                 .toggle("Palm rejection (Pencil ignores fingers)", "palmRejection"),
                 ]),

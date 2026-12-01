@@ -38,8 +38,8 @@ struct SetInfo: Codable {
     }
 
     func fileURL(_ diff: DiffInfo) -> URL { url.appendingPathComponent(diff.file) }
-    func audioURL(_ diff: DiffInfo) -> URL { url.appendingPathComponent(diff.audio) }
-    func backgroundURL(_ diff: DiffInfo) -> URL? { diff.background.map { url.appendingPathComponent($0) } }
+    func audioURL(_ diff: DiffInfo) -> URL { BeatmapFiles.audio(diff.audio, in: url) ?? url.appendingPathComponent(diff.audio) }
+    func backgroundURL(_ diff: DiffInfo) -> URL? { BeatmapFiles.background(diff.background, in: url) }
 
     var maxStars: Double { diffs.map(\.shown).max() ?? 0 }
 

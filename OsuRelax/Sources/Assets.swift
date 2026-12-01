@@ -128,6 +128,18 @@ enum Assets {
         return sizes[name] ?? .zero
     }
 
+    /// A skin image stretched to cover the whole screen (aspect kept, centred, edges cropped). Nil unless the skin has it.
+    static func fullscreen(_ name: String, in screen: CGSize) -> SKSpriteNode? {
+        guard hasCustom(name) else { return nil }
+        let node = SKSpriteNode(texture: texture(name))
+        let source = node.texture?.size() ?? .zero
+        guard source.width > 0, source.height > 0 else { return nil }
+        let s = max(screen.width / source.width, screen.height / source.height)
+        node.size = CGSize(width: source.width * s, height: source.height * s)
+        node.position = CGPoint(x: screen.width / 2, y: screen.height / 2)
+        return node
+    }
+
     static func sprite(_ name: String) -> SKSpriteNode {
         SKSpriteNode(texture: texture(name), size: size(name))
     }

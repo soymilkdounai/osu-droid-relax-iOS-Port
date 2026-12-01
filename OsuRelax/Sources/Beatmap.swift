@@ -93,7 +93,7 @@ struct Beatmap {
     }
 
     static func load(_ url: URL) throws -> Beatmap {
-        guard let text = try? String(contentsOf: url, encoding: .utf8) else { throw ParseError.unreadable }
+        guard let text = (try? String(contentsOf: url, encoding: .utf8)) ?? (try? String(contentsOf: url, encoding: .isoLatin1)) else { throw ParseError.unreadable }
         var map = Beatmap(url: url)
         var section = ""
         var rawObjects: [[String]] = []
@@ -140,8 +140,9 @@ struct Beatmap {
                 default: break
                 }
             case "[Events]":
-                if parts.count >= 3, parts[0] == "0" {
-                    map.background = parts[2].trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+                if map.background == nil, let name = BeatmapFiles.backgroundName(fromEventLine: line),
+                   !["mp4", "avi", "flv", "mov", "wmv", "m4v", "webm"].contains((name as NSString).pathExtension.lowercased()) {
+                    map.background = name
                 }
                 if parts.count >= 3, parts[0] == "2" || parts[0] == "Break",
                    let s = Double(parts[1]), let e = Double(parts[2]) {

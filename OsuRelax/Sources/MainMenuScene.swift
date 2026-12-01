@@ -135,7 +135,7 @@ final class MainMenuScene: SKScene {
         guard key != shownBackground else { return }
         shownBackground = key
         let next: SKSpriteNode
-        if let url, let image = UIImage(contentsOfFile: url.path) {
+        if let url, let image = BeatmapFiles.image(at: url) {
             next = SKSpriteNode(texture: SKTexture(image: image))
         } else {
             next = Assets.sprite("menu-background")

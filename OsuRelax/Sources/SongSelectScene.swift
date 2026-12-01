@@ -54,7 +54,7 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
         scaleMode = .aspectFit
         backgroundColor = .black
 
-        background = Assets.sprite("menu-background")
+        background = Assets.sprite(Assets.hasCustom("songselect-background") ? "songselect-background" : "menu-background")
         fit(background)
         background.position = CGPoint(x: size.width / 2, y: size.height / 2)
         background.zPosition = -20
@@ -279,10 +279,10 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
         guard key != shownBackground else { return }
         shownBackground = key
         let next: SKSpriteNode
-        if let url, let image = UIImage(contentsOfFile: url.path) {
+        if let url, let image = BeatmapFiles.image(at: url) {
             next = SKSpriteNode(texture: SKTexture(image: image))
         } else {
-            next = Assets.sprite("menu-background")
+            next = Assets.sprite(Assets.hasCustom("songselect-background") ? "songselect-background" : "menu-background")
         }
         fit(next)
         next.position = CGPoint(x: size.width / 2, y: size.height / 2)

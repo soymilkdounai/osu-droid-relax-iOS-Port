@@ -113,8 +113,8 @@ final class GameScene: SKScene {
             haptics = UIImpactFeedbackGenerator(style: .light)
         }
 
-        if let name = map.background,
-           let image = UIImage(contentsOfFile: map.folder.appendingPathComponent(name).path) {
+        if let url = BeatmapFiles.background(map.background, in: map.folder),
+           let image = BeatmapFiles.image(at: url) {
             let bg = SKSpriteNode(texture: SKTexture(image: image))
             let sx = size.width / image.size.width, sy = size.height / image.size.height
             let s = cfg.keepAspect ? min(sx, sy) : max(sx, sy)
@@ -142,7 +142,7 @@ final class GameScene: SKScene {
         loadingLabel.zPosition = 900
         addChild(loadingLabel)
 
-        let audio = map.folder.appendingPathComponent(map.audioFile)
+        let audio = BeatmapFiles.audio(map.audioFile, in: map.folder) ?? map.folder.appendingPathComponent(map.audioFile)
         Task { [weak self] in
             let url = await AudioLoader.playable(audio)
             guard let self else { return }
@@ -603,7 +603,7 @@ final class GameScene: SKScene {
                 ripple.run(.sequence([.group([.scale(to: cfg.cursorScale * 1.4, duration: 0.3),
                                               .fadeOut(withDuration: 0.3)]), .removeFromParent()]))
             }
-            if Assets.hasCustom("cursortrail") {
+            if Settings.shared.bool("cursortrail"), Assets.hasCustom("cursortrail") {
                 let from = lastTrail[i] ?? target
                 let distance = hypot(target.x - from.x, target.y - from.y)
                 if distance > 10 {
@@ -1046,11 +1046,17 @@ final class GameScene: SKScene {
         let overlay = SKNode()
         overlay.name = "overlay"
         overlay.zPosition = 1000
-        let dim = SKSpriteNode(color: .black, size: size)
-        dim.alpha = 0.6
-        dim.position = CGPoint(x: size.width / 2, y: size.height / 2)
-        dim.zPosition = 0
-        overlay.addChild(dim)
+        // Skins can ship pause-overlay / fail-background as full-screen pictures; otherwise the screen is just darkened.
+        if let picture = Assets.fullscreen(canContinue ? "pause-overlay" : "fail-background", in: size) {
+            picture.zPosition = 0
+            overlay.addChild(picture)
+        } else {
+            let dim = SKSpriteNode(color: .black, size: size)
+            dim.alpha = 0.6
+            dim.position = CGPoint(x: size.width / 2, y: size.height / 2)
+            dim.zPosition = 0
+            overlay.addChild(dim)
+        }
         var items = canContinue ? ["pause-continue"] : []
         items += ["pause-retry", "pause-back"]
         let gap = min(150, size.height / CGFloat(items.count + 1))

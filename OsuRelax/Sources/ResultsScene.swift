@@ -18,8 +18,8 @@ final class ResultsScene: SKScene {
         Assets.beatmapFolder = Settings.shared.bool("beatmapSkin") ? data.map.folder : nil
         Sounds.shared.beatmapFolder = Assets.beatmapFolder
 
-        if let name = data.map.background,
-           let image = UIImage(contentsOfFile: data.map.folder.appendingPathComponent(name).path) {
+        if let url = BeatmapFiles.background(data.map.background, in: data.map.folder),
+           let image = BeatmapFiles.image(at: url) {
             let bg = SKSpriteNode(texture: SKTexture(image: image))
             let s = max(size.width / image.size.width, size.height / image.size.height)
             bg.size = CGSize(width: image.size.width * s, height: image.size.height * s)

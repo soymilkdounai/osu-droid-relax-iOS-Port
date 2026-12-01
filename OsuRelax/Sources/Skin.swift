@@ -45,8 +45,8 @@ enum Skin {
     /// Every file under `folder`, keyed by lower-cased relative path with "/" separators, so lookups ignore case.
     private static var indexes: [String: [String: URL]] = [:]
 
-    static func index(of folder: URL) -> [String: URL] {
-        if let known = indexes[folder.path] { return known }
+    static func index(of folder: URL, fresh: Bool = false) -> [String: URL] {
+        if !fresh, let known = indexes[folder.path] { return known }
         var result: [String: URL] = [:]
         let base = folder.standardizedFileURL.path + "/"
         if let walker = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: nil) {
@@ -56,7 +56,7 @@ enum Skin {
                 result[String(path.dropFirst(base.count)).lowercased()] = url
             }
         }
-        indexes[folder.path] = result
+        if !fresh { indexes[folder.path] = result }
         return result
     }
 
