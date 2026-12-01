@@ -11,6 +11,20 @@ final class MusicPlayer: NSObject, AVAudioPlayerDelegate {
     /// Set when the user presses pause or stop, so scenes do not restart the music on their own.
     var userStopped = false
     var onChange: (() -> Void)?
+    private weak var listener: AnyObject?
+
+    /// Scene transitions call the old scene's willMove(from:) AFTER the new scene's didMove(to:), so a scene must only
+    /// remove the handler if it is still the one that owns it.
+    func listen(_ owner: AnyObject, _ handler: @escaping () -> Void) {
+        listener = owner
+        onChange = handler
+    }
+
+    func stopListening(_ owner: AnyObject) {
+        guard listener === owner else { return }
+        listener = nil
+        onChange = nil
+    }
 
     private var token = 0
 

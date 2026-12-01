@@ -91,10 +91,14 @@ enum Assets {
         if let url = customFile(name), let image = UIImage(contentsOfFile: url.path), let cg = image.cgImage {
             texture = SKTexture(cgImage: normalized(cg))
             let px = CGSize(width: cg.width, height: cg.height)
-            if let base = size {
+            let factor: CGFloat = url.lastPathComponent.contains("@2x") ? 2 : 1
+            if Settings.shared.string("skinScaling") == "resolution" {
+                // Resolution based: the image's own pixel size counts (an @2x image counts half), like osu! stable.
+                size = CGSize(width: px.width / factor, height: px.height / factor)
+            } else if let base = size {
+                // Aspect based: keep the built-in width so any skin resolution gives the same layout.
                 size = CGSize(width: base.width, height: base.width * px.height / px.width)
             } else {
-                let factor: CGFloat = url.lastPathComponent.contains("@2x") ? 2 : 1
                 size = CGSize(width: px.width / factor, height: px.height / factor)
             }
         } else if let path = bundlePath(name), let image = UIImage(contentsOfFile: path) {

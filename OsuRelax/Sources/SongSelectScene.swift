@@ -70,7 +70,7 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
         buildBottom()
         buildToolbar()
 
-        MusicPlayer.shared.onChange = { [weak self] in self?.musicChanged() }
+        MusicPlayer.shared.listen(self) { [weak self] in self?.musicChanged() }
         Library.ensureLoaded { [weak self] in self?.loaded() }
         observer = NotificationCenter.default.addObserver(forName: .libraryChanged, object: nil, queue: .main) { [weak self] _ in
             // Several notifications can arrive for one download; rescan once shortly after the last.
@@ -84,7 +84,7 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
     private var observer: NSObjectProtocol?
 
     override func willMove(from view: SKView) {
-        MusicPlayer.shared.onChange = nil
+        MusicPlayer.shared.stopListening(self)
         if let observer { NotificationCenter.default.removeObserver(observer) }
     }
 
@@ -307,7 +307,7 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
         infoLabels[2].text = String(format: "Length: %02d:%02d BPM: %.0f Combo: %d", length / 60, length % 60, d.bpm * rate, combo)
         infoLabels[3].text = "Circles: \(d.circles) Sliders: \(d.sliders) Spinners: \(d.spinners)"
         infoLabels[4].text = String(format: "AR: %.1f OD: %.1f CS: %.1f HP: %.1f Stars: %@%.2f",
-                                    preview.ar, preview.od, preview.cs, preview.hp, d.estimated || Settings.shared.string("starMode") == "droid" ? "~" : "", d.shown)
+                                    preview.ar, preview.od, preview.cs, preview.hp, d.estimated ? "~" : "", d.shown)
         updateScores()
     }
 
@@ -667,16 +667,6 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
             })
             alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
             self?.host?.present(alert, animated: true)
-        })
-        let droid = Settings.shared.string("starMode") == "droid"
-        sheet.addAction(UIAlertAction(title: "Star rating: \(droid ? "osu!droid" : "osu!standard") (tap to switch)", style: .default) { [weak self] _ in
-            let other = droid ? "standard" : "droid"
-            let pick = UIAlertController(title: "Star rating", message: "osu!standard uses the mirror's rating when available. osu!droid is converted from the standard rating with a curve fitted to real osu!droid values, so it is approximate.", preferredStyle: .alert)
-            pick.addAction(UIAlertAction(title: "osu!standard", style: .default) { _ in Settings.shared.set("standard", "starMode"); self?.refreshStars() })
-            pick.addAction(UIAlertAction(title: "osu!droid", style: .default) { _ in Settings.shared.set("droid", "starMode"); self?.refreshStars() })
-            _ = other
-            pick.addAction(UIAlertAction(title: "Cancel", style: .cancel))
-            self?.host?.present(pick, animated: true)
         })
         sheet.addAction(UIAlertAction(title: "Delete beatmap", style: .destructive) { [weak self] _ in
             let confirm = UIAlertController(title: "Delete \(set.displayTitle())?", message: "This removes it from your device.", preferredStyle: .alert)

@@ -73,7 +73,8 @@ final class SettingsController: UITableViewController, UIDocumentPickerDelegate,
             ("Skin", [
                 .action("Active skin", skin.isEmpty ? "Default" : skin) { [weak self] in self?.chooseSkin() },
                 .action("Import skin (.osk / .zip)", nil) { [weak self] in self?.importSkin() },
-                .toggle("Use the beatmap's own skin elements", "beatmapSkin")]),
+                .toggle("Use the beatmap's own skin elements", "beatmapSkin"),
+                .action("Skin image sizing", Settings.shared.string("skinScaling") == "resolution" ? "By resolution" : "By aspect ratio") { [weak self] in self?.chooseSkinScaling() }]),
             ("Library", [
                 .toggle("Prefer romanized titles", "forceromanized"),
                 .action("Rescan beatmaps", nil) { Library.clearCache(); Library.reload() },
@@ -95,6 +96,24 @@ final class SettingsController: UITableViewController, UIDocumentPickerDelegate,
     }
 
     // MARK: skins
+
+    private func chooseSkinScaling() {
+        let sheet = UIAlertController(title: "Skin image sizing",
+                                      message: "By aspect ratio keeps the built-in size and only uses the skin image's shape, so any skin resolution fits. By resolution uses the image's real pixel size (an @2x image counts half), like osu! stable, so oversized images show larger.",
+                                      preferredStyle: .actionSheet)
+        func pick(_ mode: String) {
+            Settings.shared.set(mode, "skinScaling")
+            Assets.resetCache()
+            build()
+            tableView.reloadData()
+        }
+        sheet.addAction(UIAlertAction(title: "By aspect ratio (default)", style: .default) { _ in pick("aspect") })
+        sheet.addAction(UIAlertAction(title: "By resolution", style: .default) { _ in pick("resolution") })
+        sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        sheet.popoverPresentationController?.sourceView = view
+        sheet.popoverPresentationController?.sourceRect = CGRect(x: view.bounds.midX, y: view.bounds.midY, width: 1, height: 1)
+        present(sheet, animated: true)
+    }
 
     private func chooseSkin() {
         let sheet = UIAlertController(title: "Skin", message: nil, preferredStyle: .actionSheet)

@@ -11,12 +11,8 @@ struct DiffInfo: Codable {
     var stars: Double            // osu!standard rating (mirror value when known, otherwise our estimate)
     var estimated: Bool
 
-    /// osu!droid rating, fitted to real osu!droid values (standard 2.33 / 9.40 / 10.15 shown as 2.96 / 7.35 / 7.72 in the app).
-    /// It is a curve through those samples, not the real osu!droid calculator, so treat it as approximate.
-    var droidStars: Double { 1.705 * pow(max(stars, 0.01), 0.652) }
-
-    /// Rating shown in the UI according to the "Star rating" option.
-    var shown: Double { Settings.shared.string("starMode") == "droid" ? droidStars : stars }
+    /// Rating shown in the UI.
+    var shown: Double { stars }
     var audio: String
     var background: String?
     var previewTime: Double

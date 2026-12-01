@@ -15,7 +15,7 @@ final class Settings {
         "animateFollowCircle": true, "animateComboText": true, "hitlighting": false,
         "palmRejection": false, "vibrationCircle": false, "vibrationSlider": false, "vibrationSpinner": false,
         "seekBarVibrateIntensity": 127, "forceromanized": false,
-        "skinPath": "", "beatmapSkin": false,
+        "skinPath": "", "beatmapSkin": false, "skinScaling": "aspect",
         "sortKey": "title", "mirror": "osu.direct", "favoritesOnly": false
     ]
 

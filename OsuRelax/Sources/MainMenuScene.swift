@@ -49,7 +49,7 @@ final class MainMenuScene: SKScene {
         addCredit()
         Sounds.shared.preload(["menuhit", "welcome", "welcome_piano", "seeya"])
 
-        MusicPlayer.shared.onChange = { [weak self] in self?.musicChanged() }
+        MusicPlayer.shared.listen(self) { [weak self] in self?.musicChanged() }
         observer = NotificationCenter.default.addObserver(forName: .libraryChanged, object: nil, queue: .main) { [weak self] _ in
             guard let self, self.introDone else { return }
             self.removeAction(forKey: "rescan")
@@ -68,7 +68,7 @@ final class MainMenuScene: SKScene {
     private var observer: NSObjectProtocol?
 
     override func willMove(from view: SKView) {
-        if MusicPlayer.shared.onChange != nil { MusicPlayer.shared.onChange = nil }
+        MusicPlayer.shared.stopListening(self)
         if let observer { NotificationCenter.default.removeObserver(observer) }
     }
 
@@ -111,7 +111,7 @@ final class MainMenuScene: SKScene {
         Library.ensureLoaded { [weak self] in
             guard let self else { return }
             let music = MusicPlayer.shared
-            music.onChange = { [weak self] in self?.musicChanged() }
+            music.listen(self) { [weak self] in self?.musicChanged() }
             if music.set == nil, !music.userStopped { music.playRandom(avoiding: false) } else { music.restore() }
             self.musicChanged()
         }
