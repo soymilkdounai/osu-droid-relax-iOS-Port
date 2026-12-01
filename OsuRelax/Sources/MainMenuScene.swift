@@ -112,7 +112,7 @@ final class MainMenuScene: SKScene {
             guard let self else { return }
             let music = MusicPlayer.shared
             music.onChange = { [weak self] in self?.musicChanged() }
-            if music.set == nil, !music.userStopped { music.playRandom(avoiding: false) }
+            if music.set == nil, !music.userStopped { music.playRandom(avoiding: false) } else { music.restore() }
             self.musicChanged()
         }
     }

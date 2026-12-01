@@ -69,6 +69,7 @@ final class GameScene: SKScene {
     private var skipButton: SKSpriteNode?
     private var displayedScore = -1, displayedCombo = -1, displayedAccuracy = -1.0
     private var cursorNodes: [SKSpriteNode] = []
+    private var lastTrail: [Int: CGPoint] = [:]
     private var frames = 0
     private var fpsClock: CFTimeInterval = 0
     private var breakIndex = 0
@@ -83,6 +84,8 @@ final class GameScene: SKScene {
     }
     private var followPairs: [FollowPair] = []
     private var followNext = 0
+    /// Gap between follow-point dots (osu! px on screen); small enough to read as a dotted line.
+    private var followSpacing: CGFloat { 18 * fieldScale }
 
     init(size: CGSize, map: Beatmap, mods: Mods) {
         self.map = map
@@ -165,7 +168,7 @@ final class GameScene: SKScene {
 
         var names = ["hitcircle", "hitcircleoverlay", "approachcircle", "sliderfollowcircle", "sliderendcircle",
                      "sliderendcircleoverlay", "sliderscorepoint", "reversearrow", "cursor",
-                     "hit300", "hit100", "hit50", "hit0", "lighting"] + Assets.frameNames("sliderb")
+                     "hit300", "hit100", "hit50", "hit0", "lighting", "followpoint"] + Assets.frameNames("sliderb")
         names += (0...9).flatMap { ["\(Skin.config.hitCirclePrefix)-\($0)", "\(Skin.config.scorePrefix)-\($0)"] }
         SKTexture.preload(names.filter(Assets.exists).map(Assets.texture)) {}
 
@@ -236,6 +239,7 @@ final class GameScene: SKScene {
         bg.anchorPoint = CGPoint(x: 0, y: 1)
         bg.position = CGPoint(x: 0, y: size.height)
         hud.addChild(bg)
+        healthBackground = bg
 
         healthNewStyle = Assets.hasCustom("scorebar-marker")
         let name = Assets.frameNames("scorebar-colour", separator: "-").first
@@ -332,6 +336,7 @@ final class GameScene: SKScene {
 
         spawn(now)
         updateFollowPoints(now)
+        updateComboBurst()
         processBreaks(now)
 
         if !inBreak, now > (map.objects.first?.time ?? 0) - 500 { health.drain(ms: dt) }
@@ -389,7 +394,7 @@ final class GameScene: SKScene {
     private func buildFollowPairs() {
         let objects = map.objects
         guard objects.count > 1 else { return }
-        let spacing = 32 * fieldScale
+        let spacing = followSpacing
         for i in 0..<(objects.count - 1) {
             let a = objects[i], b = objects[i + 1]
             if a.isSpinner || b.isSpinner || b.comboNumber == 1 { followPairs.append(FollowPair(from: .zero, to: .zero, start: 0, duration: 0, count: 0)); continue }
@@ -411,10 +416,11 @@ final class GameScene: SKScene {
                 let dx = pair.to.x - pair.from.x, dy = pair.to.y - pair.from.y
                 let distance = hypot(dx, dy)
                 let ux = dx / distance, uy = dy / distance
-                let spacing = 32 * fieldScale
+                let spacing = followSpacing
                 let lead = radius + (distance - 2 * radius - CGFloat(pair.count - 1) * spacing) / 2
                 for k in 0..<pair.count {
                     let dot = Assets.sprite("followpoint")
+                    dot.setScale(dot.xScale * 1.6)
                     let d = lead + CGFloat(k) * spacing
                     dot.position = CGPoint(x: pair.from.x + ux * d, y: pair.from.y + uy * d)
                     dot.zRotation = atan2(dy, dx)
@@ -451,12 +457,14 @@ final class GameScene: SKScene {
     // MARK: breaks
 
     private var arrowNodes: [SKSpriteNode] = []
+    private var healthBackground: SKSpriteNode?
     private var breakIconShown = false
 
     private func processBreaks(_ now: Double) {
         while breakIndex < map.breaks.count, now > map.breaks[breakIndex].end {
             breakIndex += 1; inBreak = false; breakIconShown = false
             hideArrows()
+            healthBackground?.alpha = 1
             backgroundNode?.alpha = 1 - cfg.dim
         }
         guard breakIndex < map.breaks.count else { return }
@@ -464,6 +472,8 @@ final class GameScene: SKScene {
         guard now >= b.start, now <= b.end else { return }
         inBreak = true
         let length = b.end - b.start
+        // The health bar is hidden for the whole break and returns when play resumes.
+        healthBackground?.alpha = 0
         let base = 1 - cfg.dim
         let bright = min(1, base + 0.3)
         // Brighten when the break starts, then ease back to the set brightness before play resumes.
@@ -489,14 +499,19 @@ final class GameScene: SKScene {
         // Warning arrows flash during the last second so the player knows play is about to resume.
         if length >= 1500, now >= b.end - 1000 {
             if arrowNodes.isEmpty {
+                // Four arrows, one in each corner, all pointing in toward the playfield.
                 for side in [-1, 1] {
-                    let arrow = Assets.sprite("play-warningarrow")
-                    arrow.xScale = CGFloat(side) * abs(arrow.xScale)
-                    arrow.position = CGPoint(x: size.width / 2 + CGFloat(side) * size.width * 0.3, y: size.height / 2)
-                    arrow.zPosition = 350
-                    arrow.alpha = 0
-                    addChild(arrow)
-                    arrowNodes.append(arrow)
+                    for row in [0.2, 0.8] {
+                        let arrow = Assets.nativeSprite("play-warningarrow")
+                        let fit = min(1, size.width * 0.12 / arrow.size.width)
+                        arrow.setScale(fit)
+                        arrow.xScale = (side < 0 ? 1 : -1) * abs(arrow.xScale)
+                        arrow.position = CGPoint(x: size.width / 2 + CGFloat(side) * size.width * 0.385, y: size.height * CGFloat(row))
+                        arrow.zPosition = 350
+                        arrow.alpha = 0
+                        addChild(arrow)
+                        arrowNodes.append(arrow)
+                    }
                 }
             }
             let phase = Int((now - (b.end - 1000)) / 125) % 2
@@ -566,12 +581,48 @@ final class GameScene: SKScene {
             let node = Assets.sprite("cursor")
             node.setScale(cfg.cursorScale)
             node.zPosition = 800
+            if Assets.hasCustom("cursormiddle") {
+                let middle = Assets.sprite("cursormiddle")
+                middle.zPosition = 0.01
+                node.addChild(middle)
+            }
             addChild(node)
             cursorNodes.append(node)
         }
         for (i, node) in cursorNodes.enumerated() {
             node.isHidden = i >= down.count
-            if i < down.count { node.position = down[i] }
+            guard i < down.count else { lastTrail[i] = nil; continue }
+            let target = down[i]
+            if lastTrail[i] == nil, Assets.hasCustom("cursor-ripple") {
+                let ripple = Assets.sprite("cursor-ripple")
+                ripple.position = target
+                ripple.zPosition = 790
+                ripple.setScale(cfg.cursorScale * 0.5)
+                ripple.alpha = 0.8
+                addChild(ripple)
+                ripple.run(.sequence([.group([.scale(to: cfg.cursorScale * 1.4, duration: 0.3),
+                                              .fadeOut(withDuration: 0.3)]), .removeFromParent()]))
+            }
+            if Assets.hasCustom("cursortrail") {
+                let from = lastTrail[i] ?? target
+                let distance = hypot(target.x - from.x, target.y - from.y)
+                if distance > 10 {
+                    let steps = min(6, Int(distance / 10))
+                    for k in 1...steps {
+                        let t = CGFloat(k) / CGFloat(steps)
+                        let dot = Assets.sprite("cursortrail")
+                        dot.position = CGPoint(x: from.x + (target.x - from.x) * t, y: from.y + (target.y - from.y) * t)
+                        dot.setScale(cfg.cursorScale)
+                        dot.zPosition = 780
+                        addChild(dot)
+                        dot.run(.sequence([.fadeOut(withDuration: 0.25), .removeFromParent()]))
+                    }
+                    lastTrail[i] = target
+                } else if lastTrail[i] == nil { lastTrail[i] = target }
+            } else {
+                lastTrail[i] = target
+            }
+            node.position = target
         }
     }
 
@@ -758,7 +809,19 @@ final class GameScene: SKScene {
             }
         }
         let at = position ?? node.headPosition
-        showJudgement(result, at: at)
+        // End-of-combo variants: all 300s = geki (300g); no 50s or misses = katu (300k / 100k).
+        comboResults.append(result)
+        var variant = "hit\(result)"
+        if object.endsCombo, result > 0 {
+            let clean = !comboResults.contains { $0 < 100 }
+            let all300 = !comboResults.contains { $0 != 300 }
+            if result == 300 { variant = all300 ? "hit300g" : clean ? "hit300k" : "hit300" }
+            else if result == 100, clean { variant = "hit100k" }
+            if variant != "hit\(result)" { Sounds.shared.play(variant) }
+        }
+        if object.endsCombo { comboResults.removeAll() }
+        showJudgement(result, at: at, sprite: variant)
+        if result > 0 { burstParticles(result, at: at) }
         if cfg.lighting, result > 0 {
             let light = Assets.sprite("lighting")
             light.blendMode = .add
@@ -771,9 +834,45 @@ final class GameScene: SKScene {
         refreshHUD()
     }
 
-    private func showJudgement(_ result: Int, at p: CGPoint, small: Bool = false) {
+    private var comboResults: [Int] = []
+    private var lastBurstCombo = 0
+
+    /// Skins can ship particle50/100/300 (a little spray on each hit).
+    private func burstParticles(_ result: Int, at p: CGPoint) {
+        let name = "particle\(result)"
+        guard Assets.hasCustom(name) else { return }
+        for i in 0..<6 {
+            let dot = Assets.nativeSprite(name)
+            dot.position = p
+            dot.zPosition = 280
+            addChild(dot)
+            let angle = CGFloat(i) / 6 * .pi * 2 + CGFloat.random(in: 0...0.5)
+            let distance = radius * CGFloat.random(in: 0.7...1.3)
+            dot.run(.sequence([.group([.moveBy(x: cos(angle) * distance, y: sin(angle) * distance, duration: 0.4),
+                                       .fadeOut(withDuration: 0.4)]), .removeFromParent()]))
+        }
+    }
+
+    /// Skins can ship comboburst: it slides in at the bottom left every 30 combo.
+    private func updateComboBurst() {
+        let combo = score.combo
+        defer { lastBurstCombo = combo }
+        guard combo > lastBurstCombo, combo / 30 > lastBurstCombo / 30, combo >= 30,
+              Assets.hasCustom("comboburst") else { return }
+        let burst = Assets.nativeSprite("comboburst")
+        burst.anchorPoint = CGPoint(x: 0, y: 0)
+        burst.position = CGPoint(x: -burst.size.width, y: 0)
+        burst.zPosition = 90
+        addChild(burst)
+        burst.run(.sequence([.moveTo(x: 0, duration: 0.25), .wait(forDuration: 0.6),
+                             .group([.fadeOut(withDuration: 0.4), .moveTo(x: -burst.size.width, duration: 0.4)]),
+                             .removeFromParent()]))
+        Sounds.shared.play("comboburst")
+    }
+
+    private func showJudgement(_ result: Int, at p: CGPoint, small: Bool = false, sprite name: String? = nil) {
         if small { return }
-        let sprite = Assets.sprite("hit\(result)")
+        let sprite = Assets.sprite(name ?? "hit\(result)")
         sprite.position = CGPoint(x: p.x, y: p.y - radius * 0.1)
         sprite.zPosition = 300
         sprite.setScale(objectScale * 0.5)
@@ -939,6 +1038,7 @@ final class GameScene: SKScene {
         pausedAt = CACurrentMediaTime()
         player?.pause()
         Sounds.shared.stopLoop()
+        Sounds.shared.startLoop("pause-loop", volume: 0.8)
         showMenu(title: nil, canContinue: true)
     }
 
@@ -968,6 +1068,7 @@ final class GameScene: SKScene {
     }
 
     private func resume() {
+        Sounds.shared.stopLoop()
         childNode(withName: "overlay")?.removeFromParent()
         if !audioStarted { startHost += CACurrentMediaTime() - pausedAt }
         if audioStarted { player?.play() }

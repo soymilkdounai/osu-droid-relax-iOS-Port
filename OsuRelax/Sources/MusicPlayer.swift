@@ -64,8 +64,18 @@ final class MusicPlayer: NSObject, AVAudioPlayerDelegate {
         userStopped = false
     }
 
+    /// After a game (which halts the player) bring back the song that was selected.
+    func restore() {
+        guard player == nil, !userStopped, let set, let diff else { return }
+        play(set: set, diff: diff, forceRestart: true)
+    }
+
     func togglePause() {
-        guard let player else { playRandom(avoiding: false); return }
+        guard let player else {
+            userStopped = false
+            if set != nil { restore() } else { playRandom(avoiding: false) }
+            return
+        }
         if player.isPlaying { player.pause(); userStopped = true } else { player.play(); userStopped = false }
         onChange?()
     }

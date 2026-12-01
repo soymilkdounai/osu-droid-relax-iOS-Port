@@ -69,22 +69,14 @@ extension BeatmapSet {
 }
 
 enum Mirror: String, CaseIterable {
-    case osuDirect = "osu.direct", catboy = "catboy.best"
+    case osuDirect = "osu.direct"
 
-    static var current: Mirror {
-        get { Mirror(rawValue: Settings.shared.string("mirror")) ?? .osuDirect }
-        set { Settings.shared.set(newValue.rawValue, "mirror") }
-    }
+    static var current: Mirror { .osuDirect }
 
-    var searchURL: String { self == .osuDirect ? "https://osu.direct/api/v2/search" : "https://catboy.best/api/v2/search" }
+    var searchURL: String { "https://osu.direct/api/v2/search" }
     var limitKey: String { "amount" }
-    func downloadURL(_ id: Int) -> URL? {
-        URL(string: self == .osuDirect ? "https://osu.direct/api/d/\(id)" : "https://catboy.best/d/\(id)")
-    }
-    func previewURL(_ beatmapID: Int) -> URL? {
-        URL(string: self == .osuDirect ? "https://osu.direct/api/media/preview/\(beatmapID)"
-                                        : "https://catboy.best/preview/audio/\(beatmapID)")
-    }
+    func downloadURL(_ id: Int) -> URL? { URL(string: "https://osu.direct/api/d/\(id)") }
+    func previewURL(_ beatmapID: Int) -> URL? { URL(string: "https://osu.direct/api/media/preview/\(beatmapID)") }
 }
 
 private extension UIColor {
@@ -200,23 +192,7 @@ final class BeatmapDownloaderController: UIViewController, UICollectionViewDataS
         filtersButton.tintColor = .white
         filtersButton.showsMenuAsPrimaryAction = true
         updateFilterMenu()
-        let mirror = UIButton(type: .system)
-        mirror.setTitleColor(.white, for: .normal)
-        mirror.tintColor = .white
-        mirror.showsMenuAsPrimaryAction = true
-        func refreshMirror() {
-            mirror.setTitle("Mirror: \(Mirror.current.rawValue)", for: .normal)
-            mirror.menu = UIMenu(title: "Download mirror", children: Mirror.allCases.map { m in
-                UIAction(title: m.rawValue, state: m == Mirror.current ? .on : .off) { [weak self] _ in
-                    Mirror.current = m
-                    refreshMirror()
-                    self?.reload()
-                }
-            })
-        }
-        refreshMirror()
-
-        let bar = UIStackView(arrangedSubviews: [back, searchBar, filtersButton, mirror])
+        let bar = UIStackView(arrangedSubviews: [back, searchBar, filtersButton])
         bar.spacing = 20
         bar.alignment = .center
         let barBackground = UIView()
@@ -321,20 +297,11 @@ final class BeatmapDownloaderController: UIViewController, UICollectionViewDataS
 
         Task { @MainActor [weak self] in
             do {
-                // The first attempt uses every filter; catboy.best is retried with only the basics in case it rejects one.
                 var attempts: [[URLQueryItem]] = [[
                     URLQueryItem(name: "sort", value: sortValue), URLQueryItem(name: "mode", value: "0"),
                     URLQueryItem(name: "query", value: query), URLQueryItem(name: "offset", value: String(offset)),
                     URLQueryItem(name: mirror.limitKey, value: String(Self.pageSize))]]
                 if let status { attempts[0].append(URLQueryItem(name: "status", value: String(status))) }
-                if mirror == .catboy {
-                    attempts.append([URLQueryItem(name: "q", value: query), URLQueryItem(name: "query", value: query),
-                                     URLQueryItem(name: "mode", value: "0"), URLQueryItem(name: "offset", value: String(offset)),
-                                     URLQueryItem(name: "limit", value: String(Self.pageSize)),
-                                     URLQueryItem(name: "amount", value: String(Self.pageSize))])
-                    attempts.append([URLQueryItem(name: "q", value: query), URLQueryItem(name: "offset", value: String(offset)),
-                                     URLQueryItem(name: "limit", value: String(Self.pageSize))])
-                }
                 var page: [BeatmapSet]?
                 var lastError = "no response"
                 for items in attempts {

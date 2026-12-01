@@ -265,9 +265,8 @@ struct Beatmap {
     // MARK: rough difficulty estimate
 
     /// A strain-based estimate, NOT the official osu!droid star rating.
-    func estimatedStars(droid: Bool = false) -> Double {
-        // osu!droid uses its own circle-size scale, so the same map plays (and rates) differently there.
-        let radius = droid ? 64 * Double(droidScale(cs: cs)) : 54.4 - 4.48 * Double(cs - 5)
+    func estimatedStars() -> Double {
+        let radius = 54.4 - 4.48 * Double(cs - 5)
         let scaling = 50 / radius
         func skill(_ values: [(Double, Double)], decay: Double, multiplier: Double) -> Double {
             guard let first = values.first else { return 0 }

@@ -191,6 +191,7 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
     private func loaded() {
         let music = MusicPlayer.shared
         let folder = music.set?.folder ?? UserDefaults.standard.string(forKey: "lastSet")
+        music.restore()
         reload()
         if let folder, let set = Library.sets.first(where: { $0.folder == folder }) {
             let name = music.diff?.file ?? UserDefaults.standard.string(forKey: "lastDiff")
@@ -670,7 +671,7 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
         let droid = Settings.shared.string("starMode") == "droid"
         sheet.addAction(UIAlertAction(title: "Star rating: \(droid ? "osu!droid" : "osu!standard") (tap to switch)", style: .default) { [weak self] _ in
             let other = droid ? "standard" : "droid"
-            let pick = UIAlertController(title: "Star rating", message: "osu!standard uses the mirror's rating when available. osu!droid is an on-device estimate using osu!droid's circle size scale.", preferredStyle: .alert)
+            let pick = UIAlertController(title: "Star rating", message: "osu!standard uses the mirror's rating when available. osu!droid is converted from the standard rating with a curve fitted to real osu!droid values, so it is approximate.", preferredStyle: .alert)
             pick.addAction(UIAlertAction(title: "osu!standard", style: .default) { _ in Settings.shared.set("standard", "starMode"); self?.refreshStars() })
             pick.addAction(UIAlertAction(title: "osu!droid", style: .default) { _ in Settings.shared.set("droid", "starMode"); self?.refreshStars() })
             _ = other

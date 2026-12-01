@@ -102,11 +102,13 @@ final class ObjectNode: SKNode {
             buildEvents(path: path, spans: spans, spanDuration: spanDuration, tickInterval: tickInterval, color: color)
         }
 
-        let circle = Assets.sprite("hitcircle")
+        // Sliders use sliderstartcircle(overlay) when the skin ships them, otherwise the normal hit circle.
+        let sliderHead = object.isSlider && Assets.hasCustom("sliderstartcircle")
+        let circle = Assets.sprite(sliderHead ? "sliderstartcircle" : "hitcircle")
         circle.color = color
         circle.colorBlendFactor = 1
         head.addChild(circle)
-        let overlay = Assets.sprite("hitcircleoverlay")
+        let overlay = Assets.sprite(sliderHead && Assets.hasCustom("sliderstartcircleoverlay") ? "sliderstartcircleoverlay" : "hitcircleoverlay")
         overlay.zPosition = 0.0001
         head.addChild(overlay)
         let digits = Assets.number(String(object.comboNumber), prefix: Skin.config.hitCirclePrefix)
@@ -365,6 +367,7 @@ final class SpinnerView: SKNode {
     private let meterMask = SKSpriteNode(color: .white, size: .zero)
     private let meter = Assets.sprite("spinner-metre")
     private let unit: CGFloat
+    private var spinTop: SKSpriteNode?, middle: SKSpriteNode?, middle2: SKSpriteNode?, glow: SKSpriteNode?
 
     init(duration: Double, fieldHeight: CGFloat) {
         unit = min(1, fieldHeight * 0.9 / max(1, Assets.size("spinner-circle").height))
@@ -388,6 +391,30 @@ final class SpinnerView: SKNode {
         disc.setScale(unit)
         disc.zPosition = 0.0005
         addChild(disc)
+
+        // Newer-style spinner skins: bottom / top (spins) / middle layers, a glow, plus the osu! and rpm pieces.
+        if Assets.hasCustom("spinner-top") || Assets.hasCustom("spinner-bottom") {
+            disc.isHidden = true
+            crop.isHidden = true
+            func layer(_ name: String, z: CGFloat) -> SKSpriteNode? {
+                guard Assets.exists(name) else { return nil }
+                let node = Assets.sprite(name)
+                node.setScale(unit)
+                node.zPosition = z
+                addChild(node)
+                return node
+            }
+            _ = layer("spinner-bottom", z: 0.0004)
+            spinTop = layer("spinner-top", z: 0.0006)
+            middle = layer("spinner-middle", z: 0.0007)
+            middle2 = layer("spinner-middle2", z: 0.0008)
+            middle2?.isHidden = true
+            glow = layer("spinner-glow", z: 0.0009)
+            glow?.blendMode = .add
+            glow?.alpha = 0
+            if let osu = layer("spinner-osu", z: 0.0012) { osu.position = CGPoint(x: 0, y: fieldHeight * 0.3) }
+            if let rpm = layer("spinner-rpm", z: 0.0012) { rpm.position = CGPoint(x: 0, y: -fieldHeight * 0.42) }
+        }
         ring.setScale(unit * 1.7)
         ring.zPosition = 0.001
         addChild(ring)
@@ -415,6 +442,9 @@ final class SpinnerView: SKNode {
 
     func update(rotation delta: CGFloat, progress: CGFloat, cleared: Bool) {
         disc.zRotation += delta
+        spinTop?.zRotation += delta
+        glow?.alpha = min(1, progress)
+        if cleared { middle2?.isHidden = false; middle?.isHidden = middle2 == nil }
         meterMask.size.height = meter.size.height * min(1, progress)
         if delta != 0 { spinText.alpha = 0 }
         clearText.alpha = cleared ? 1 : 0

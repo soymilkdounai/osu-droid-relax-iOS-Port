@@ -9,11 +9,14 @@ struct DiffInfo: Codable {
     var length: Double
     var circles: Int, sliders: Int, spinners: Int
     var stars: Double            // osu!standard rating (mirror value when known, otherwise our estimate)
-    var droidStars: Double?      // osu!droid-scale estimate
     var estimated: Bool
 
+    /// osu!droid rating, fitted to real osu!droid values (standard 2.33 / 9.40 / 10.15 shown as 2.96 / 7.35 / 7.72 in the app).
+    /// It is a curve through those samples, not the real osu!droid calculator, so treat it as approximate.
+    var droidStars: Double { 1.705 * pow(max(stars, 0.01), 0.652) }
+
     /// Rating shown in the UI according to the "Star rating" option.
-    var shown: Double { Settings.shared.string("starMode") == "droid" ? (droidStars ?? stars) : stars }
+    var shown: Double { Settings.shared.string("starMode") == "droid" ? droidStars : stars }
     var audio: String
     var background: String?
     var previewTime: Double
@@ -154,7 +157,7 @@ enum Library {
             for file in files {
                 let url = folder.appendingPathComponent(file)
                 let modified = ((try? fm.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-                if let old = cached[name]?.diffs.first(where: { $0.file == file && $0.modified == modified && $0.droidStars != nil }) {
+                if let old = cached[name]?.diffs.first(where: { $0.file == file && $0.modified == modified }) {
                     diffs.append(old)
                     continue
                 }
@@ -166,7 +169,7 @@ enum Library {
                     bpm: map.bpm.rounded(), length: map.length,
                     circles: map.objects.filter { !$0.isSlider && !$0.isSpinner }.count,
                     sliders: map.objects.filter(\.isSlider).count, spinners: map.objects.filter(\.isSpinner).count,
-                    stars: known ?? map.estimatedStars(), droidStars: map.estimatedStars(droid: true), estimated: known == nil,
+                    stars: known ?? map.estimatedStars(), estimated: known == nil,
                     audio: map.audioFile, background: map.background, previewTime: map.previewTime, modified: modified))
             }
             guard !diffs.isEmpty else { continue }
