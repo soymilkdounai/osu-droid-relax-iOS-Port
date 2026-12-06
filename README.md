@@ -5,7 +5,7 @@ A fully offline port of the osu!droid relax client, made to support iOS devices.
 
 # Download the client here!
 
-**[Releases](https://https://github.com/soymilkdounai/osu-droid-relax-iOS-Port/releases)** - download the .ipa file here!
+**[Releases](https://github.com/soymilkdounai/osu-droid-relax-iOS-Port/releases)** - download the .ipa file here!
 
 # How do I install?
 
@@ -18,10 +18,10 @@ A fully offline port of the osu!droid relax client, made to support iOS devices.
 
 ## How to install via PlumeImpactor (beginner friendly I promise)
 
--You will need a PC, a cable that supports data transfer, and your iOS device.
+You will need a PC, a cable that supports data transfer, and your iOS device.
 
 1. On your computer, download the latest release of PlumeImpactor **[Here](https://github.com/claration/impactor/releases/tag/v2.7.3)**! (Ensure you also have iTunes/Apple Devices installed.)
-2. On your computer, download the .ipa file at **[Releases](https://https://github.com/soymilkdounai/osu-droid-relax-iOS-Port/releases)**
+2. On your computer, download the .ipa file at **[Releases](https://github.com/soymilkdounai/osu-droid-relax-iOS-Port/releases)**
 3. On your device, go into Settings > Privacy & Security > Developer Mode, and enable Developer Mode
 4. On your computer, open iTunes/Apple Devices and PlumeImpactor
 5. Connect the cable from your PC to your device
@@ -39,4 +39,3 @@ A fully offline port of the osu!droid relax client, made to support iOS devices.
 I sincerely thank whoever sends support and feedback, it means a lot to me :)
 
 This port was made by soymilk (@soymilksekai on TikTok), the original osu!droid relax client was made by PayToUse on GitHub :)
-
