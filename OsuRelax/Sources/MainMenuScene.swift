@@ -208,12 +208,13 @@ final class MainMenuScene: SKScene {
         addChild(credit)
     }
 
-    /// Top-left profile card like the Android one: icon, name, performance and accuracy from local plays.
+    /// Top-left profile card: tap to open the Best Performance (BP) list.
     private func addProfilePanel() {
         let stats = Profile.stats()
         let inset = Router.shared.safeInset
+        let width: CGFloat = 396
         let height: CGFloat = 112
-        let panel = SKShapeNode(rect: CGRect(x: 0, y: -height, width: 380, height: height), cornerRadius: 10)
+        let panel = SKShapeNode(rect: CGRect(x: 0, y: -height, width: width, height: height), cornerRadius: 10)
         panel.fillColor = UIColor(white: 0, alpha: 0.55)
         panel.strokeColor = UIColor(white: 1, alpha: 0.2)
         panel.position = CGPoint(x: 10 + inset, y: size.height - 10)
@@ -246,9 +247,23 @@ final class MainMenuScene: SKScene {
             l.name = "profile"
             panel.addChild(l)
         }
-        label(String(Profile.name.prefix(22)), size: 28, y: -26, bold: true)
-        label(String(format: "Performance: %.0fpp", stats.pp), size: 20, y: -58)
+        label(String(Profile.name.prefix(16)), size: 28, y: -26, bold: true)
+        label(String(format: "Performance: %.1fpp", stats.pp), size: 20, y: -58)
         label(String(format: "Accuracy: %.2f%%", stats.accuracy * 100), size: 20, y: -84)
+
+        let bpTag = SKShapeNode(rectOf: CGSize(width: 58, height: 26), cornerRadius: 6)
+        bpTag.fillColor = UIColor(red: 0.20, green: 0.55, blue: 0.90, alpha: 0.45)
+        bpTag.strokeColor = UIColor(red: 0.45, green: 0.82, blue: 1.0, alpha: 0.6)
+        bpTag.position = CGPoint(x: width - 40, y: -26)
+        bpTag.name = "profile"
+        let bpText = SKLabelNode(fontNamed: "HelveticaNeue-Bold")
+        bpText.text = "BP ›"
+        bpText.fontSize = 15
+        bpText.fontColor = UIColor(red: 0.72, green: 0.92, blue: 1.0, alpha: 1)
+        bpText.verticalAlignmentMode = .center
+        bpText.name = "profile"
+        bpTag.addChild(bpText)
+        panel.addChild(bpTag)
     }
 
     private func addDownloadTab() {
@@ -299,7 +314,7 @@ final class MainMenuScene: SKScene {
         let tapped = nodes(at: p).compactMap(\.name)
         if tapped.contains("profile") {
             Sounds.shared.play("menuhit")
-            Router.shared.showSettings()
+            Router.shared.showBestPerformance(fromMenu: true)
             return
         }
         if tapped.contains("downloader") {

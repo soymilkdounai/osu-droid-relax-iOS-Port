@@ -35,8 +35,80 @@ final class Router {
         }
     }
 
+    func playReplay(map: Beatmap, mods: Mods, replay: ReplayData, replayFile: String? = nil, returnToMenu: Bool = false) {
+        dismissAll { [self] in
+            let scene = GameScene(size: sceneSize, map: map, mods: mods,
+                                  replay: replay, replayFile: replayFile, returnToMenu: returnToMenu)
+            skView?.presentScene(scene, transition: .fade(withDuration: 0.4))
+        }
+    }
+
     func showResults(_ data: ResultData) {
         skView?.presentScene(ResultsScene(size: sceneSize, data: data), transition: .fade(withDuration: 0.5))
+    }
+
+    func canOpenHistoricalResult(for record: ScoreRecord) -> Bool {
+        let parts = record.map.split(separator: "/", maxSplits: 1).map(String.init)
+        guard parts.count == 2,
+              let set = Library.sets.first(where: { $0.folder == parts[0] }),
+              set.diffs.contains(where: { $0.file == parts[1] }) else {
+            return false
+        }
+        return true
+    }
+
+    func showHistoricalResult(for record: ScoreRecord, returnToMenu: Bool = false) {
+        let parts = record.map.split(separator: "/", maxSplits: 1).map(String.init)
+        guard parts.count == 2,
+              let set = Library.sets.first(where: { $0.folder == parts[0] }),
+              let diff = set.diffs.first(where: { $0.file == parts[1] }) else {
+            alert("Beatmap file not found on device. It may have been deleted.")
+            return
+        }
+        do {
+            let map = try Beatmap.load(set.fileURL(diff))
+            let stars = record.stars ?? diff.stars ?? droidStarRating(for: map) ?? 3
+            let actualPP = Profile.performance(stars: stars, accuracy: record.accuracy,
+                                               misses: record.misses, mods: record.mods)
+            let fcPP = Profile.fcPerformance(stars: stars, n300: record.n300, n100: record.n100,
+                                             n50: record.n50, misses: record.misses,
+                                             accuracy: record.accuracy, mods: record.mods)
+            let isFC = record.fullCombo ?? (record.misses == 0)
+            let data = ResultData(
+                map: map,
+                mods: record.mods,
+                score: record.score,
+                accuracy: record.accuracy,
+                maxCombo: record.maxCombo,
+                n300: record.n300,
+                n100: record.n100,
+                n50: record.n50,
+                misses: record.misses,
+                mark: record.mark,
+                fullCombo: isFC,
+                failed: false,
+                newBest: false,
+                stars: stars,
+                pp: actualPP,
+                fcPP: fcPP,
+                bpRank: Profile.bpRank(forMapKey: record.map),
+                replayFile: record.replayFile,
+                isReplay: false,
+                isHistorical: true,
+                returnToMenu: returnToMenu
+            )
+            dismissAll { [self] in
+                skView?.presentScene(ResultsScene(size: sceneSize, data: data), transition: .fade(withDuration: 0.4))
+            }
+        } catch {
+            alert("This beatmap can't be loaded: \(error.localizedDescription)")
+        }
+    }
+
+    func showBestPerformance(fromMenu: Bool = true) {
+        let nav = UINavigationController(rootViewController: BestPerformanceController(fromMenu: fromMenu))
+        nav.modalPresentationStyle = .fullScreen
+        (host?.presentedViewController ?? host)?.present(nav, animated: true)
     }
 
     func showSettings() {

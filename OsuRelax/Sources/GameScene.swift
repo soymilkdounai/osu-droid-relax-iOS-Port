@@ -13,6 +13,14 @@ struct ResultData {
     var fullCombo: Bool
     var failed: Bool
     var newBest = false
+    var stars: Double? = nil
+    var pp: Double? = nil
+    var fcPP: Double? = nil
+    var bpRank: Int? = nil
+    var replayFile: String? = nil
+    var isReplay = false
+    var isHistorical = false
+    var returnToMenu = false
 }
 
 /// Reusable sprite-glyph row so HUD updates never tear down and reallocate SpriteKit nodes on every hit.
@@ -72,6 +80,10 @@ final class GameScene: SKScene {
 
     let map: Beatmap
     let mods: Mods
+    private let replay: ReplayData?
+    private let replayFile: String?
+    private let returnToMenuAfterReplay: Bool
+    private var isReplay: Bool { replay != nil }
     private let diff: Difficulty
     private let cfg = GameSettings()
     private let hitWindow: HitWindow
@@ -183,9 +195,24 @@ final class GameScene: SKScene {
     private var followNext = 0
     private var activeFollowIndices: [Int] = []
 
-    init(size: CGSize, map: Beatmap, mods: Mods) {
+    // Replay recording & playback state
+    private var recordedFrames: [ReplayFrame] = []
+    private var recordedTaps: [ReplayTap] = []
+    private var fingerSlotMap: [ObjectIdentifier: Int] = [:]
+    private var nextFingerSlot = 0
+    private var lastRecordedFrameTime: Double = -1e9
+    private var lastRecordedCursors: [ReplayCursor] = []
+    private var replayFrameIndex = 0
+    private var replayTapIndex = 0
+    private let replayTokens: [NSObject] = (0..<16).map { _ in NSObject() }
+
+    init(size: CGSize, map: Beatmap, mods: Mods, replay: ReplayData? = nil,
+         replayFile: String? = nil, returnToMenu: Bool = false) {
         self.map = map
         self.mods = mods
+        self.replay = replay
+        self.replayFile = replayFile
+        self.returnToMenuAfterReplay = returnToMenu
         diff = Difficulty(map: map, mods: mods)
         hitWindow = HitWindow(od: Double(diff.od))
         score = Score(difficulty: diff, mods: mods)
@@ -455,6 +482,16 @@ final class GameScene: SKScene {
         pause.zPosition = 2
         hud.addChild(pause)
 
+        if isReplay {
+            let badge = SKLabelNode(fontNamed: "Menlo-Bold")
+            badge.text = "REPLAY"
+            badge.fontSize = 16
+            badge.fontColor = UIColor(red: 0.45, green: 0.88, blue: 1.0, alpha: 0.9)
+            badge.position = CGPoint(x: size.width / 2, y: size.height - 64)
+            badge.zPosition = 2
+            hud.addChild(badge)
+        }
+
         // "Hide in-game UI" hides everything except the pause button, so you can still pause.
         if cfg.hideUI {
             for child in hud.children where child !== pause { child.isHidden = true }
@@ -593,19 +630,54 @@ final class GameScene: SKScene {
 
         if !inBreak, now > (map.objects.first?.time ?? 0) - 500 { health.drain(ms: dt) }
 
-        let virtual = mods.has(.auto) ? autoCursor(now) : nil
-        for tap in input.consumeTaps() where !mods.relaxLike { manualTap(tap.position, now: now) }
-
-        // Snapshot cursor positions once per frame instead of allocating per active object.
-        let positions = cursorPositions(virtual)
-        let downs = downPositions(virtual)
+        let positions: [CGPoint]
+        let downs: [CGPoint]
+        let activeDownCursors: [(ObjectIdentifier, CGPoint)]
         let relax = mods.relaxLike
+
+        if let replay {
+            _ = input.consumeTaps()
+            while replayTapIndex < replay.taps.count, replay.taps[replayTapIndex].t <= now {
+                let tap = replay.taps[replayTapIndex]
+                replayTapIndex += 1
+                if !relax { manualTap(fromReplayCoord(tap.x, tap.y), now: tap.t) }
+            }
+            let sample = sampleReplayCursors(replay, at: now)
+            positions = sample.map(\.position)
+            var dPos: [CGPoint] = []
+            var dCursors: [(ObjectIdentifier, CGPoint)] = []
+            dPos.reserveCapacity(sample.count)
+            dCursors.reserveCapacity(sample.count)
+            for item in sample where item.isDown {
+                dPos.append(item.position)
+                dCursors.append((item.id, item.position))
+            }
+            downs = dPos
+            activeDownCursors = dCursors
+        } else {
+            let virtual = mods.has(.auto) ? autoCursor(now) : nil
+            let taps = input.consumeTaps()
+            if !mods.has(.auto) {
+                for tap in taps {
+                    let (rx, ry) = toReplayCoord(tap.position)
+                    recordedTaps.append(ReplayTap(t: now, x: rx, y: ry))
+                }
+                recordReplayFrameIfNeeded(now: now)
+            }
+            for tap in taps where !relax { manualTap(tap.position, now: now) }
+
+            // Snapshot cursor positions once per frame instead of allocating per active object.
+            positions = cursorPositions(virtual)
+            downs = downPositions(virtual)
+            activeDownCursors = input.cursors.compactMap { $0.value.isDown ? ($0.key, $0.value.position) : nil }
+        }
 
         var i = 0
         var earlierUnjudged = false
         while i < active.count {
             let node = active[i]
-            if step(node, now: now, positions: positions, downs: downs, relax: relax, isUnlocked: !earlierUnjudged) {
+            if step(node, now: now, positions: positions, downs: downs,
+                    activeDownCursors: activeDownCursors, relax: relax, isUnlocked: !earlierUnjudged) {
                 node.finish(hit: node.hits > 0 || node.headJudged)
                 active.remove(at: i)
             } else {
@@ -915,6 +987,94 @@ final class GameScene: SKScene {
         }
     }
 
+    // MARK: replay recording & sampling
+
+    private func toReplayCoord(_ screenPoint: CGPoint) -> (Float, Float) {
+        let s = max(0.001, fieldScale)
+        return (Float((screenPoint.x - size.width / 2) / s),
+                Float((screenPoint.y - size.height / 2) / s))
+    }
+
+    private func fromReplayCoord(_ rx: Float, _ ry: Float) -> CGPoint {
+        CGPoint(x: size.width / 2 + CGFloat(rx) * fieldScale,
+                y: size.height / 2 + CGFloat(ry) * fieldScale)
+    }
+
+    private func recordReplayFrameIfNeeded(now: Double) {
+        if fingerSlotMap.count > 64 {
+            let liveKeys = Set(input.cursors.keys)
+            fingerSlotMap = fingerSlotMap.filter { liveKeys.contains($0.key) }
+        }
+        var current: [ReplayCursor] = []
+        current.reserveCapacity(input.cursors.count)
+        for (oid, cursor) in input.cursors {
+            let slot: Int
+            if let existing = fingerSlotMap[oid] {
+                slot = existing
+            } else {
+                slot = nextFingerSlot
+                nextFingerSlot += 1
+                fingerSlotMap[oid] = slot
+            }
+            let (rx, ry) = toReplayCoord(cursor.position)
+            current.append(ReplayCursor(id: slot, x: rx, y: ry, down: cursor.isDown))
+        }
+        current.sort { $0.id < $1.id }
+
+        var shouldRecord = false
+        if current.count != lastRecordedCursors.count {
+            shouldRecord = true
+        } else if !current.isEmpty {
+            for (a, b) in zip(current, lastRecordedCursors) {
+                if a.id != b.id || a.down != b.down {
+                    shouldRecord = true
+                    break
+                }
+                let dx = a.x - b.x, dy = a.y - b.y
+                if dx * dx + dy * dy >= 2.25 {
+                    shouldRecord = true
+                    break
+                }
+            }
+            if !shouldRecord && (now - lastRecordedFrameTime >= 16) {
+                shouldRecord = true
+            }
+        }
+        guard shouldRecord else { return }
+        recordedFrames.append(ReplayFrame(t: now, cursors: current))
+        lastRecordedCursors = current
+        lastRecordedFrameTime = now
+    }
+
+    private func sampleReplayCursors(_ replay: ReplayData, at now: Double) -> [(id: ObjectIdentifier, position: CGPoint, isDown: Bool)] {
+        let frames = replay.frames
+        guard !frames.isEmpty, now >= frames[0].t else { return [] }
+        while replayFrameIndex + 1 < frames.count, frames[replayFrameIndex + 1].t <= now {
+            replayFrameIndex += 1
+        }
+        let curr = frames[replayFrameIndex]
+        let next = (replayFrameIndex + 1 < frames.count) ? frames[replayFrameIndex + 1] : nil
+        let interpAlpha: Float
+        if let next {
+            let gap = next.t - curr.t
+            interpAlpha = (gap > 0.5 && gap < 120) ? Float(max(0, min(1, (now - curr.t) / gap))) : 0
+        } else {
+            interpAlpha = 0
+        }
+        var out: [(ObjectIdentifier, CGPoint, Bool)] = []
+        out.reserveCapacity(curr.cursors.count)
+        for c in curr.cursors {
+            var x = c.x, y = c.y
+            if interpAlpha > 0, let n = next?.cursors.first(where: { $0.id == c.id }) {
+                x += (n.x - x) * interpAlpha
+                y += (n.y - y) * interpAlpha
+            }
+            let token = replayTokens[abs(c.id) % replayTokens.count]
+            out.append((ObjectIdentifier(token), fromReplayCoord(x, y), c.down))
+        }
+        return out
+    }
+
     // MARK: hit logic
 
     private func manualTap(_ p: CGPoint, now: Double) {
@@ -934,6 +1094,7 @@ final class GameScene: SKScene {
 
     /// Advances one object. Returns true when it is finished and should be removed.
     private func step(_ node: ObjectNode, now: Double, positions: [CGPoint], downs: [CGPoint],
+                      activeDownCursors: [(ObjectIdentifier, CGPoint)],
                       relax: Bool, isUnlocked: Bool) -> Bool {
         let object = node.object
 
@@ -1033,8 +1194,8 @@ final class GameScene: SKScene {
             if mods.has(.auto) {
                 delta = 0.5
             } else {
-                for (id, c) in input.cursors where c.isDown {
-                    let angle = atan2(c.position.y - center.y, c.position.x - center.x)
+                for (id, pos) in activeDownCursors {
+                    let angle = atan2(pos.y - center.y, pos.x - center.x)
                     if let last = node.lastAngle[id] {
                         var d = angle - last
                         if d > .pi { d -= 2 * .pi }
@@ -1043,7 +1204,7 @@ final class GameScene: SKScene {
                     }
                     node.lastAngle[id] = angle
                 }
-                if !input.anyDown { node.lastAngle.removeAll() }
+                if activeDownCursors.isEmpty { node.lastAngle.removeAll() }
             }
             node.spin += abs(delta)
             let rotations = node.spin / (2 * .pi)
@@ -1269,7 +1430,7 @@ final class GameScene: SKScene {
     // MARK: fail
 
     private func fails() -> Bool {
-        if mods.has(.auto) { return false }
+        if mods.has(.auto) || isReplay { return false }
         if mods.has(.suddenDeath) && score.misses > 0 { return true }
         if mods.has(.perfect) && (score.misses > 0 || score.n100 + score.n50 > 0 || sliderBreaks > 0) { return true }
         return health.value <= 0 && !mods.has(.noFail)
@@ -1361,18 +1522,38 @@ final class GameScene: SKScene {
         player?.stop()
         Sounds.shared.stopLoop()
         let hiddenLike = mods.has(.hidden)
+        let resolvedStars = Library.sets.first { $0.folder == map.folder.lastPathComponent }?
+            .diffs.first { $0.file == map.url.lastPathComponent }?.stars
+            ?? droidStarRating(for: map)
+        let starVal = resolvedStars ?? 3
+        let actualPP = Profile.performance(stars: starVal, accuracy: score.accuracy, misses: score.misses, mods: mods)
+        let fcPP = Profile.fcPerformance(stars: starVal, n300: score.n300, n100: score.n100,
+                                         n50: score.n50, misses: score.misses,
+                                         accuracy: score.accuracy, mods: mods)
+        let key = "\(map.folder.lastPathComponent)/\(map.url.lastPathComponent)"
+        let isFC = score.misses == 0 && sliderBreaks == 0
         var data = ResultData(map: map, mods: mods, score: score.total, accuracy: score.accuracy,
                               maxCombo: score.maxCombo, n300: score.n300, n100: score.n100, n50: score.n50,
                               misses: score.misses, mark: score.mark(hiddenLike: hiddenLike),
-                              fullCombo: score.misses == 0 && sliderBreaks == 0, failed: false)
-        if !mods.has(.auto) {
-            let key = "\(map.folder.lastPathComponent)/\(map.url.lastPathComponent)"
+                              fullCombo: isFC, failed: false,
+                              stars: resolvedStars, pp: actualPP, fcPP: fcPP,
+                              replayFile: replayFile, isReplay: isReplay,
+                              returnToMenu: returnToMenuAfterReplay)
+        if !isReplay, !mods.has(.auto) {
+            let timestamp = Date().timeIntervalSince1970
+            let savedReplay = ReplayStore.save(ReplayData(
+                mapKey: key, mods: mods, date: timestamp,
+                frames: recordedFrames, taps: recordedTaps
+            ))
+            data.replayFile = savedReplay
+            let displayTitle = "\(map.artistDisplay) - \(map.titleDisplay) [\(map.version)]"
             data.newBest = ScoreStore.add(ScoreRecord(
                 map: key, score: data.score, accuracy: data.accuracy, maxCombo: data.maxCombo, mark: data.mark,
-                mods: mods, date: Date().timeIntervalSince1970,
+                mods: mods, date: timestamp,
                 n300: data.n300, n100: data.n100, n50: data.n50, misses: data.misses,
-                stars: Library.sets.first { $0.folder == map.folder.lastPathComponent }?
-                    .diffs.first { $0.file == map.url.lastPathComponent }?.stars))
+                stars: resolvedStars, pp: actualPP, title: displayTitle,
+                fullCombo: isFC, replayFile: savedReplay))
+            data.bpRank = Profile.bpRank(forMapKey: key)
         }
         Router.shared.showResults(data)
     }
@@ -1380,22 +1561,44 @@ final class GameScene: SKScene {
     // MARK: touches
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        if state == .finished { Router.shared.showSongSelect(); return }
+        if state == .finished {
+            if returnToMenuAfterReplay { Router.shared.showMenu() } else { Router.shared.showSongSelect() }
+            return
+        }
         if let touch = touches.first, state == .paused || state == .failed || state == .playing {
             let names = nodes(at: touch.location(in: self)).compactMap(\.name)
             if state != .playing {
                 if names.contains("pause-continue") { resume() }
-                else if names.contains("pause-retry") { Router.shared.play(map: map, mods: mods) }
-                else if names.contains("pause-back") { Router.shared.showSongSelect() }
+                else if names.contains("pause-retry") {
+                    if let replay {
+                        Router.shared.playReplay(map: map, mods: mods, replay: replay,
+                                                 replayFile: replayFile, returnToMenu: returnToMenuAfterReplay)
+                    } else {
+                        Router.shared.play(map: map, mods: mods)
+                    }
+                }
+                else if names.contains("pause-back") {
+                    if returnToMenuAfterReplay { Router.shared.showMenu() } else { Router.shared.showSongSelect() }
+                }
                 return
             }
             if names.contains("pause") { pauseGame(); return }
             if names.contains("skip") { skipIntro(); return }
         }
+        guard !isReplay else { return }
         input.began(touches, in: self)
     }
 
-    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) { input.moved(touches, in: self) }
-    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) { input.ended(touches, in: self) }
-    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) { input.ended(touches, in: self) }
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard !isReplay else { return }
+        input.moved(touches, in: self)
+    }
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard !isReplay else { return }
+        input.ended(touches, in: self)
+    }
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard !isReplay else { return }
+        input.ended(touches, in: self)
+    }
 }
