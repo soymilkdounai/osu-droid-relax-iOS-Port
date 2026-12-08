@@ -17,18 +17,16 @@ struct ResultData {
 
 /// Reusable sprite-glyph row so HUD updates never tear down and reallocate SpriteKit nodes on every hit.
 private final class SpriteNumberRow: SKNode {
-    private let scale: CGFloat
     private let align: SKLabelHorizontalAlignmentMode
     private var glyphs: [Character: (SKTexture, CGSize)] = [:]
     private var pool: [SKSpriteNode] = []
 
     init(prefix: String, scale: CGFloat, align: SKLabelHorizontalAlignmentMode) {
-        self.scale = scale
         self.align = align
         super.init()
         for c in "0123456789.,%x" {
             if let spec = Assets.glyphSpec(c, prefix: prefix, fallbackPrefix: "score") {
-                glyphs[c] = spec
+                glyphs[c] = (spec.0, CGSize(width: spec.1.width * scale, height: spec.1.height * scale))
             }
         }
     }
@@ -48,11 +46,10 @@ private final class SpriteNumberRow: SKNode {
                 if node.isHidden { node.isHidden = false }
             } else {
                 node = SKSpriteNode(texture: spec.0, size: spec.1)
-                node.setScale(scale)
                 addChild(node)
                 pool.append(node)
             }
-            let w = spec.1.width * scale
+            let w = spec.1.width
             node.position.x = x + w / 2
             x += w
             used += 1
@@ -348,8 +345,7 @@ final class GameScene: SKScene {
         }
         names += ["\(Skin.config.scorePrefix)-dot", "\(Skin.config.scorePrefix)-percent", "\(Skin.config.scorePrefix)-x",
                   "score-dot", "score-percent", "score-x"]
-        var texturesToPreload = names.filter(Assets.exists).map(Assets.texture)
-        texturesToPreload.append(ObjectNode.preloadDiscTexture())
+        let texturesToPreload = names.filter(Assets.exists).map(Assets.texture)
         SKTexture.preload(texturesToPreload) {}
 
         // Pre-build follow pairs before frame 1 so the first frame never hitches.
