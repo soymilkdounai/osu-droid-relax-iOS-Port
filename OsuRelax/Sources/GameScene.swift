@@ -15,6 +15,60 @@ struct ResultData {
     var newBest = false
 }
 
+/// Reusable sprite-glyph row so HUD updates never tear down and reallocate SpriteKit nodes on every hit.
+private final class SpriteNumberRow: SKNode {
+    private let scale: CGFloat
+    private let align: SKLabelHorizontalAlignmentMode
+    private var glyphs: [Character: (SKTexture, CGSize)] = [:]
+    private var pool: [SKSpriteNode] = []
+
+    init(prefix: String, scale: CGFloat, align: SKLabelHorizontalAlignmentMode) {
+        self.scale = scale
+        self.align = align
+        super.init()
+        for c in "0123456789.,%x" {
+            if let spec = Assets.glyphSpec(c, prefix: prefix, fallbackPrefix: "score") {
+                glyphs[c] = spec
+            }
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    func setText(_ text: String) {
+        var used = 0
+        var x: CGFloat = 0
+        for c in text {
+            guard let spec = glyphs[c] else { continue }
+            let node: SKSpriteNode
+            if used < pool.count {
+                node = pool[used]
+                if node.texture !== spec.0 { node.texture = spec.0 }
+                if node.size != spec.1 { node.size = spec.1 }
+                if node.isHidden { node.isHidden = false }
+            } else {
+                node = SKSpriteNode(texture: spec.0, size: spec.1)
+                node.setScale(scale)
+                addChild(node)
+                pool.append(node)
+            }
+            let w = spec.1.width * scale
+            node.position.x = x + w / 2
+            x += w
+            used += 1
+        }
+        for i in used..<pool.count where !pool[i].isHidden {
+            pool[i].isHidden = true
+        }
+        let shift: CGFloat = align == .left ? 0 : align == .right ? -x : -x / 2
+        if shift != 0 {
+            for i in 0..<used {
+                pool[i].position.x += shift
+            }
+        }
+    }
+}
+
 /// Gameplay. Relax (on by default) hits circles for you when the cursor is on them; without it you tap.
 final class GameScene: SKScene {
     private enum State { case loading, playing, paused, failing, failed, finished }
@@ -47,21 +101,65 @@ final class GameScene: SKScene {
     private var autoIndex = 0
     private var lastCursor = CGPoint.zero
 
-    // Layout
-    private var fieldScale: CGFloat { size.height * 0.8 / 384 * cfg.playfield }
-    private var objectScale: CGFloat { CGFloat(droidScale(cs: diff.cs)) * fieldScale }
-    private var radius: CGFloat { 64 * objectScale }
-    private var stackScale: CGFloat { (1 - 0.7 * (CGFloat(diff.cs) - 5) / 5) / 2 }
+    // Cached layout & session config (eliminates per-frame UserDefaults / Skin lookups)
+    private var fieldScale: CGFloat = 1
+    private var objectScale: CGFloat = 1
+    private var radius: CGFloat = 64
+    private var stackScale: CGFloat = 0.5
+    private var followSpacing: CGFloat = 18
+    private var comboPalette: [UIColor] = []
+    private var objectResources: ObjectResources?
+    private var cachedDim: CGFloat = 0.5
+    private var cachedShowCursor = true
+    private var cachedCursorScale: CGFloat = 1
+    private var cachedCursorTrail = false
+    private var cachedHasCursorMiddle = false
+    private var cachedHasCursorRipple = false
+    private var cachedHasComboBurst = false
+    private var cachedLighting = false
+    private var cachedComboAnim = false
+    private var cachedShowStats = false
+    private var cachedVibrateCircle = false
+    private var cachedVibrateSlider = false
+    private var cachedVibrateSpinner = false
+    private var cachedVibrateIntensity: CGFloat = 1
+    private var particleSpecs: [Int: (SKTexture, CGSize)] = [:]
+    private var lightingSpec: (SKTexture, CGSize)?
+    private var followPointSpec: (SKTexture, CGSize)?
+
+    // Cached actions
+    private lazy var trailFadeAction: SKAction = .sequence([.fadeOut(withDuration: 0.25), .hide()])
+    private lazy var lightingFadeAction: SKAction = .sequence([.fadeOut(withDuration: 0.25), .removeFromParent()])
+    private lazy var comboPopAction: SKAction = .scale(to: 1, duration: 0.12)
+    private lazy var hitGoodAction: SKAction = .sequence([
+        .scale(to: objectScale * 0.85, duration: 0.12),
+        .wait(forDuration: 0.35),
+        .fadeOut(withDuration: 0.25),
+        .removeFromParent()
+    ])
+    private lazy var hitMissAction: SKAction = .sequence([
+        .group([.scale(to: objectScale * 0.9, duration: 0.15), .moveBy(x: 0, y: -radius * 0.4, duration: 0.6)]),
+        .fadeOut(withDuration: 0.2),
+        .removeFromParent()
+    ])
 
     // HUD
     private let hud = SKNode()
-    private let scoreNode = SKNode(), accuracyNode = SKNode(), comboNode = SKNode()
-    private var healthMask = SKSpriteNode()
+    private var scoreRow: SpriteNumberRow!
+    private var accuracyRow: SpriteNumberRow!
+    private var comboRow: SpriteNumberRow!
+    private var healthFill = SKSpriteNode()
+    private var healthFillBaseTexture: SKTexture?
     private var healthMarker = SKSpriteNode()
     private var healthOrigin = CGPoint.zero
     private var healthFillSize = CGSize.zero
     private var healthNewStyle = false
     private var shownHealth: CGFloat = 1
+    private var lastRenderedHealth: CGFloat = -1
+    private var lastHealthTier = -1
+    private var kiNormalTex: SKTexture?
+    private var kiDangerTex: SKTexture?
+    private var kiDanger2Tex: SKTexture?
     private let progressBar = SKSpriteNode(color: UIColor(white: 1, alpha: 0.6), size: CGSize(width: 1, height: 4))
     private let fpsLabel = SKLabelNode(fontNamed: "Menlo-Bold")
     private let statsLabel = SKLabelNode(fontNamed: "Menlo-Bold")
@@ -69,6 +167,8 @@ final class GameScene: SKScene {
     private var skipButton: SKSpriteNode?
     private var displayedScore = -1, displayedCombo = -1, displayedAccuracy = -1.0
     private var cursorNodes: [SKSpriteNode] = []
+    private var trailPool: [SKSpriteNode] = []
+    private var trailCursor = 0
     private var lastTrail: [Int: CGPoint] = [:]
     private var frames = 0
     private var fpsClock: CFTimeInterval = 0
@@ -84,8 +184,7 @@ final class GameScene: SKScene {
     }
     private var followPairs: [FollowPair] = []
     private var followNext = 0
-    /// Gap between follow-point dots (osu! px on screen); small enough to read as a dotted line.
-    private var followSpacing: CGFloat { 18 * fieldScale }
+    private var activeFollowIndices: [Int] = []
 
     init(size: CGSize, map: Beatmap, mods: Mods) {
         self.map = map
@@ -106,11 +205,47 @@ final class GameScene: SKScene {
     override func didMove(to view: SKView) {
         backgroundColor = .black
         view.isMultipleTouchEnabled = true
+        // Enable SpriteKit draw-call batching and 120Hz ProMotion frame pacing.
+        view.ignoresSiblingOrder = true
+        view.shouldCullNonVisibleNodes = true
+        let maxFPS = view.window?.windowScene?.screen.maximumFramesPerSecond ?? UIScreen.main.maximumFramesPerSecond
+        view.preferredFramesPerSecond = max(60, maxFPS)
+
         Assets.beatmapFolder = Settings.shared.bool("beatmapSkin") ? map.folder : nil
         Sounds.shared.beatmapFolder = Settings.shared.bool("beatmapSkin") ? map.folder : nil
         MusicPlayer.shared.halt()
-        if cfg.vibrateCircle || cfg.vibrateSlider || cfg.vibrateSpinner {
+
+        // Cache layout constants & settings once per gameplay session.
+        let playfield = cfg.playfield
+        fieldScale = size.height * 0.8 / 384 * playfield
+        objectScale = CGFloat(droidScale(cs: diff.cs)) * fieldScale
+        radius = 64 * objectScale
+        stackScale = (1 - 0.7 * (CGFloat(diff.cs) - 5) / 5) / 2
+        followSpacing = 18 * fieldScale
+
+        cachedDim = cfg.dim
+        cachedShowCursor = cfg.showCursor
+        cachedCursorScale = cfg.cursorScale
+        cachedCursorTrail = Settings.shared.bool("cursortrail") && Assets.hasCustom("cursortrail")
+        cachedHasCursorMiddle = Assets.hasCustom("cursormiddle")
+        cachedHasCursorRipple = Assets.hasCustom("cursor-ripple")
+        cachedHasComboBurst = Assets.hasCustom("comboburst")
+        cachedLighting = cfg.lighting
+        cachedComboAnim = cfg.comboAnim
+        cachedShowStats = cfg.showStats
+        cachedVibrateCircle = cfg.vibrateCircle
+        cachedVibrateSlider = cfg.vibrateSlider
+        cachedVibrateSpinner = cfg.vibrateSpinner
+        cachedVibrateIntensity = cfg.vibrateIntensity
+
+        comboPalette = cfg.customColors
+            ?? (!map.colors.isEmpty ? map.colors : (!Skin.config.comboColors.isEmpty ? Skin.config.comboColors
+                : [UIColor(red: 0, green: 0.79, blue: 0, alpha: 1), UIColor(red: 0.07, green: 0.49, blue: 1, alpha: 1),
+                   UIColor(red: 0.95, green: 0.09, blue: 0.22, alpha: 1), UIColor(red: 1, green: 0.75, blue: 0, alpha: 1)]))
+
+        if cachedVibrateCircle || cachedVibrateSlider || cachedVibrateSpinner {
             haptics = UIImpactFeedbackGenerator(style: .light)
+            haptics?.prepare()
         }
 
         if let url = BeatmapFiles.background(map.background, in: map.folder),
@@ -120,21 +255,30 @@ final class GameScene: SKScene {
             let s = cfg.keepAspect ? min(sx, sy) : max(sx, sy)
             bg.size = CGSize(width: image.size.width * s, height: image.size.height * s)
             bg.position = CGPoint(x: size.width / 2, y: size.height / 2)
-            bg.alpha = 1 - cfg.dim
+            bg.alpha = 1 - cachedDim
             bg.zPosition = -100
             addChild(bg)
             backgroundNode = bg
         }
         if cfg.border {
-            // Like the Android client: the whole screen frame, scaled down by the playfield size.
-            let w = size.width * cfg.playfield, h = size.height * cfg.playfield
-            let rect = CGRect(x: size.width / 2 - w / 2, y: size.height / 2 - h / 2, width: w, height: h)
-            let border = SKShapeNode(rect: rect)
-            let brightness = 1 - cfg.dim
-            border.strokeColor = UIColor(white: 1, alpha: 0.2 + 0.6 * brightness)
-            border.lineWidth = max(2, 5 * cfg.playfield)
-            border.zPosition = -50
-            addChild(border)
+            // 4 batched sprite strips instead of an unbatched SKShapeNode.
+            let w = size.width * playfield, h = size.height * playfield
+            let thickness = max(2, 5 * playfield)
+            let brightness = 1 - cachedDim
+            let borderColor = UIColor(white: 1, alpha: 0.2 + 0.6 * brightness)
+            let cx = size.width / 2, cy = size.height / 2
+            let edges: [(CGSize, CGPoint)] = [
+                (CGSize(width: w + thickness, height: thickness), CGPoint(x: cx, y: cy + h / 2)),
+                (CGSize(width: w + thickness, height: thickness), CGPoint(x: cx, y: cy - h / 2)),
+                (CGSize(width: thickness, height: h), CGPoint(x: cx - w / 2, y: cy)),
+                (CGSize(width: thickness, height: h), CGPoint(x: cx + w / 2, y: cy))
+            ]
+            for (edgeSize, pos) in edges {
+                let edge = SKSpriteNode(color: borderColor, size: edgeSize)
+                edge.position = pos
+                edge.zPosition = -50
+                addChild(edge)
+            }
         }
         buildHUD()
 
@@ -166,26 +310,97 @@ final class GameScene: SKScene {
         p.prepareToPlay()
         p.rate = Float(mods.rate)
         player = p
-        loadingLabel.removeFromParent()
 
-        var names = ["hitcircle", "hitcircleoverlay", "approachcircle", "sliderfollowcircle", "sliderendcircle",
-                     "sliderendcircleoverlay", "sliderscorepoint", "reversearrow", "cursor",
-                     "hit300", "hit100", "hit50", "hit0", "lighting", "followpoint"] + Assets.frameNames("sliderb")
-        names += (0...9).flatMap { ["\(Skin.config.hitCirclePrefix)-\($0)", "\(Skin.config.scorePrefix)-\($0)"] }
-        SKTexture.preload(names.filter(Assets.exists).map(Assets.texture)) {}
+        // Pre-resolve shared textures and sprite specs before gameplay starts.
+        objectResources = ObjectResources.build(cfg: cfg)
+        followPointSpec = Assets.textureAndSize("followpoint")
+        if cachedLighting { lightingSpec = Assets.textureAndSize("lighting") }
+        for result in [50, 100, 300] {
+            let name = "particle\(result)"
+            if Assets.hasCustom(name) {
+                particleSpecs[result] = (Assets.texture(name), Assets.nativeSize(name))
+            }
+        }
+
+        // Pre-allocate cursor trail ring buffer so 120Hz cursor movement allocates zero nodes.
+        if cachedCursorTrail {
+            let spec = Assets.textureAndSize("cursortrail")
+            trailPool.reserveCapacity(48)
+            for _ in 0..<48 {
+                let dot = SKSpriteNode(texture: spec.0, size: spec.1)
+                dot.setScale(cachedCursorScale)
+                dot.zPosition = 780
+                dot.isHidden = true
+                addChild(dot)
+                trailPool.append(dot)
+            }
+        }
+
+        var names = ["hitcircle", "hitcircleoverlay", "sliderstartcircle", "sliderstartcircleoverlay",
+                     "approachcircle", "sliderfollowcircle", "sliderendcircle", "sliderendcircleoverlay",
+                     "sliderscorepoint", "reversearrow", "cursor", "cursormiddle", "cursortrail", "cursor-ripple",
+                     "hit300", "hit300g", "hit300k", "hit100", "hit100k", "hit50", "hit0",
+                     "lighting", "followpoint", "particle300", "particle100", "particle50",
+                     "comboburst", "play-skip", "play-warningarrow", "section-pass", "section-fail"]
+            + Assets.frameNames("sliderb")
+        names += (0...9).flatMap {
+            ["\(Skin.config.hitCirclePrefix)-\($0)", "default-\($0)", "\(Skin.config.scorePrefix)-\($0)", "score-\($0)"]
+        }
+        names += ["\(Skin.config.scorePrefix)-dot", "\(Skin.config.scorePrefix)-percent", "\(Skin.config.scorePrefix)-x",
+                  "score-dot", "score-percent", "score-x"]
+        var texturesToPreload = names.filter(Assets.exists).map(Assets.texture)
+        texturesToPreload.append(ObjectNode.preloadDiscTexture())
+        SKTexture.preload(texturesToPreload) {}
+
+        // Pre-build follow pairs before frame 1 so the first frame never hitches.
+        buildFollowPairs()
+
+        // Pre-decode all hit sounds used by this beatmap into RAM buffers before gameplay starts.
+        Sounds.shared.preload(collectBeatmapSounds())
+
+        loadingLabel.removeFromParent()
 
         let setOffset = Double(Library.sets.first { $0.folder == map.folder.lastPathComponent }?.offset ?? 0)
         latency = AVAudioSession.sharedInstance().outputLatency * 1000 + cfg.offset + setOffset
-        leadIn = max(1500, Difficulty(map: map, mods: mods).preempt - (map.objects.first?.time ?? 0) + 500)
+        leadIn = max(1500, diff.preempt - (map.objects.first?.time ?? 0) + 500)
         startHost = CACurrentMediaTime()
         fpsClock = startHost
         state = .playing
-        Sounds.shared.preload(["normal-hitnormal", "soft-hitnormal", "drum-hitnormal", "combobreak",
-                               "normal-slidertick", "normal-sliderslide", "failsound", "sectionpass", "sectionfail"])
+
         NotificationCenter.default.addObserver(self, selector: #selector(pauseGame),
                                                name: UIApplication.willResignActiveNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(pauseGame),
                                                name: AVAudioSession.interruptionNotification, object: nil)
+    }
+
+    private func collectBeatmapSounds() -> [String] {
+        var set: Set<String> = [
+            "combobreak", "failsound", "sectionpass", "sectionfail", "spinnerbonus", "comboburst",
+            "hit300g", "hit300k", "hit100k"
+        ]
+        for bank in ["normal", "soft", "drum"] {
+            for what in ["hitnormal", "hitwhistle", "hitfinish", "hitclap", "slidertick", "sliderslide"] {
+                set.insert("\(bank)-\(what)")
+            }
+        }
+        for object in map.objects {
+            let tp = map.timingPoint(at: object.time + 5)
+            var normal = object.normalBank
+            if normal == 0 { normal = tp?.sampleSet ?? 0 }
+            if normal == 0 { normal = map.defaultSampleSet }
+            var addition = object.additionBank
+            if addition == 0 { addition = normal }
+            let index = object.sampleIndex > 0 ? object.sampleIndex : (tp?.sampleIndex ?? 0)
+            guard index > 1 else { continue }
+            set.insert("\(bankName(normal))-hitnormal\(index)")
+            let sounds = object.edgeSounds.isEmpty ? [object.hitSound] : object.edgeSounds
+            for s in sounds {
+                if s & 2 != 0 { set.insert("\(bankName(addition))-hitwhistle\(index)") }
+                if s & 4 != 0 { set.insert("\(bankName(addition))-hitfinish\(index)") }
+                if s & 8 != 0 { set.insert("\(bankName(addition))-hitclap\(index)") }
+            }
+        }
+        return Array(set)
     }
 
     override func willMove(from view: SKView) {
@@ -201,19 +416,31 @@ final class GameScene: SKScene {
         addChild(hud)
         buildHealthBar()
 
-        scoreNode.position = CGPoint(x: size.width - 14, y: size.height - 36)
-        accuracyNode.position = CGPoint(x: size.width - 14, y: size.height - 80)
-        comboNode.position = CGPoint(x: 14, y: 40)
-        [scoreNode, accuracyNode, comboNode].forEach { hud.addChild($0) }
+        let prefix = Skin.config.scorePrefix
+        scoreRow = SpriteNumberRow(prefix: prefix, scale: 0.85, align: .right)
+        scoreRow.position = CGPoint(x: size.width - 14, y: size.height - 36)
+        scoreRow.zPosition = 1
+
+        accuracyRow = SpriteNumberRow(prefix: prefix, scale: 0.55, align: .right)
+        accuracyRow.position = CGPoint(x: size.width - 14, y: size.height - 80)
+        accuracyRow.zPosition = 1
+
+        comboRow = SpriteNumberRow(prefix: prefix, scale: 1.1, align: .left)
+        comboRow.position = CGPoint(x: 14, y: 40)
+        comboRow.zPosition = 1
+
+        [scoreRow!, accuracyRow!, comboRow!].forEach { hud.addChild($0) }
 
         progressBar.anchorPoint = CGPoint(x: 0, y: 1)
         progressBar.position = CGPoint(x: 0, y: size.height)
         progressBar.size.width = 1
+        progressBar.zPosition = 1
         hud.addChild(progressBar)
 
         for label in [fpsLabel, statsLabel] {
             label.fontSize = 18
             label.fontColor = UIColor(white: 1, alpha: 0.8)
+            label.zPosition = 1
             hud.addChild(label)
         }
         fpsLabel.horizontalAlignmentMode = .left
@@ -221,7 +448,7 @@ final class GameScene: SKScene {
         fpsLabel.isHidden = !cfg.showFPS
         statsLabel.horizontalAlignmentMode = .right
         statsLabel.position = CGPoint(x: size.width - 14, y: size.height - 108)
-        statsLabel.isHidden = !cfg.showStats
+        statsLabel.isHidden = !cachedShowStats
 
         let pause = SKLabelNode(fontNamed: "Menlo-Bold")
         pause.text = "II"
@@ -229,37 +456,44 @@ final class GameScene: SKScene {
         pause.fontSize = 30
         pause.position = CGPoint(x: size.width / 2, y: size.height - 40)
         pause.alpha = 0.5
+        pause.zPosition = 2
         hud.addChild(pause)
 
         // "Hide in-game UI" hides everything except the pause button, so you can still pause.
-        for child in hud.children where child !== pause { child.isHidden = cfg.hideUI }
+        if cfg.hideUI {
+            for child in hud.children where child !== pause { child.isHidden = true }
+        }
         refreshHUD(force: true)
     }
 
-    /// Health bar placed like HUDHealthBar.kt: fill inset in the background, cropped from the right.
+    /// Health bar placed like HUDHealthBar.kt: cropped via UV sub-rect (no SKCropNode offscreen pass).
     private func buildHealthBar() {
         let bg = Assets.nativeSprite("scorebar-bg")
         bg.anchorPoint = CGPoint(x: 0, y: 1)
         bg.position = CGPoint(x: 0, y: size.height)
+        bg.zPosition = 0
         hud.addChild(bg)
         healthBackground = bg
 
         healthNewStyle = Assets.hasCustom("scorebar-marker")
         let name = Assets.frameNames("scorebar-colour", separator: "-").first
             ?? Assets.frameNames("scorebar-colour").first ?? "scorebar-colour"
-        let fill = Assets.nativeSprite(name)
-        fill.anchorPoint = CGPoint(x: 0, y: 1)
-        healthFillSize = fill.size
+        let baseTex = Assets.texture(name)
+        healthFillBaseTexture = baseTex
+        healthFillSize = Assets.nativeSize(name)
         healthOrigin = healthNewStyle ? CGPoint(x: 12, y: -12.48) : CGPoint(x: 4.8, y: -16)
 
-        let crop = SKCropNode()
-        crop.position = healthOrigin
-        crop.zPosition = 0.1
-        healthMask = SKSpriteNode(color: .white, size: fill.size)
-        healthMask.anchorPoint = CGPoint(x: 0, y: 1)
-        crop.maskNode = healthMask
-        crop.addChild(fill)
-        bg.addChild(crop)
+        healthFill = SKSpriteNode(texture: baseTex, size: healthFillSize)
+        healthFill.anchorPoint = CGPoint(x: 0, y: 1)
+        healthFill.position = healthOrigin
+        healthFill.zPosition = 0.1
+        bg.addChild(healthFill)
+
+        if !healthNewStyle {
+            if Assets.exists("scorebar-ki") { kiNormalTex = Assets.texture("scorebar-ki") }
+            if Assets.exists("scorebar-kidanger") { kiDangerTex = Assets.texture("scorebar-kidanger") }
+            if Assets.exists("scorebar-kidanger2") { kiDanger2Tex = Assets.texture("scorebar-kidanger2") }
+        }
 
         healthMarker = Assets.nativeSprite(healthNewStyle ? "scorebar-marker" : "scorebar-ki")
         healthMarker.zPosition = 0.2
@@ -271,12 +505,24 @@ final class GameScene: SKScene {
     private func updateHealthBar(immediately: Bool = false) {
         let target = CGFloat(max(0, min(1, health.value)))
         shownHealth = immediately ? target : shownHealth + (target - shownHealth) * 0.25
-        healthMask.size.width = max(0.01, healthFillSize.width * shownHealth)
-        healthMarker.position = CGPoint(x: healthOrigin.x + healthFillSize.width * shownHealth,
-                                        y: healthOrigin.y - healthFillSize.height / 2)
+        if immediately || abs(shownHealth - lastRenderedHealth) > 0.001 {
+            lastRenderedHealth = shownHealth
+            let clamped = max(0.001, min(1, shownHealth))
+            if let base = healthFillBaseTexture {
+                healthFill.texture = SKTexture(rect: CGRect(x: 0, y: 0, width: clamped, height: 1), in: base)
+            }
+            healthFill.size = CGSize(width: healthFillSize.width * clamped, height: healthFillSize.height)
+            healthMarker.position = CGPoint(x: healthOrigin.x + healthFillSize.width * shownHealth,
+                                            y: healthOrigin.y - healthFillSize.height / 2)
+        }
         if !healthNewStyle {
-            let name = health.value < 0.2 ? "scorebar-kidanger2" : health.value < 0.5 ? "scorebar-kidanger" : "scorebar-ki"
-            if Assets.exists(name) { healthMarker.texture = Assets.texture(name) }
+            let tier = health.value < 0.2 ? 2 : health.value < 0.5 ? 1 : 0
+            if tier != lastHealthTier {
+                lastHealthTier = tier
+                let tex = tier == 2 ? (kiDanger2Tex ?? kiNormalTex)
+                        : tier == 1 ? (kiDangerTex ?? kiNormalTex) : kiNormalTex
+                if let tex { healthMarker.texture = tex }
+            }
         }
     }
 
@@ -289,7 +535,14 @@ final class GameScene: SKScene {
 
     private func converter(for object: HitObject) -> (CGPoint) -> CGPoint {
         let offset = CGFloat(object.stackHeight) * -6.4 * stackScale
-        return { [unowned self] p in self.toScreen(CGPoint(x: p.x + offset, y: p.y + offset)) }
+        let hardRock = mods.has(.hardRock)
+        let fScale = fieldScale
+        let halfW = size.width / 2, halfH = size.height / 2
+        return { p in
+            let px = p.x + offset
+            let py = hardRock ? 384 - (p.y + offset) : (p.y + offset)
+            return CGPoint(x: halfW + (px - 256) * fScale, y: halfH - (py - 192) * fScale)
+        }
     }
 
     // MARK: time
@@ -347,19 +600,26 @@ final class GameScene: SKScene {
         let virtual = mods.has(.auto) ? autoCursor(now) : nil
         for tap in input.consumeTaps() where !mods.relaxLike { manualTap(tap.position, now: now) }
 
+        // Snapshot cursor positions once per frame instead of allocating per active object.
+        let positions = cursorPositions(virtual)
+        let downs = downPositions(virtual)
+        let relax = mods.relaxLike
+
         var i = 0
+        var earlierUnjudged = false
         while i < active.count {
             let node = active[i]
-            if step(node, now: now, virtual: virtual) {
+            if step(node, now: now, positions: positions, downs: downs, relax: relax, isUnlocked: !earlierUnjudged) {
                 node.finish(hit: node.hits > 0 || node.headJudged)
                 active.remove(at: i)
             } else {
+                if !node.headJudged && !node.object.isSpinner { earlierUnjudged = true }
                 node.refresh(now: now)
                 i += 1
             }
         }
         updateSlideSound()
-        updateCursors(virtual)
+        updateCursors(downs)
         refreshHUD()
         if fails() { startFail(); return }
         updateSkip(now)
@@ -372,16 +632,16 @@ final class GameScene: SKScene {
 
     private func spawn(_ now: Double) {
         let preempt = diff.preempt
+        let hidden = mods.has(.hidden)
+        let palette = comboPalette
+        let paletteCount = max(1, palette.count)
+        let res = objectResources
         while nextObject < map.objects.count, map.objects[nextObject].time - preempt <= now {
             let object = map.objects[nextObject]
-            let palette: [UIColor] = cfg.customColors
-                ?? (!map.colors.isEmpty ? map.colors : (!Skin.config.comboColors.isEmpty ? Skin.config.comboColors
-                    : [UIColor(red: 0, green: 0.79, blue: 0, alpha: 1), UIColor(red: 0.07, green: 0.49, blue: 1, alpha: 1),
-                       UIColor(red: 0.95, green: 0.09, blue: 0.22, alpha: 1), UIColor(red: 1, green: 0.75, blue: 0, alpha: 1)]))
-            let node = ObjectNode(object: object, color: palette[object.comboColor % palette.count],
-                                  scale: objectScale, preempt: preempt, hiddenMod: mods.has(.hidden),
+            let node = ObjectNode(object: object, color: palette[object.comboColor % paletteCount],
+                                  scale: objectScale, preempt: preempt, hiddenMod: hidden,
                                   firstObject: nextObject == 0, cfg: cfg, fieldHeight: size.height,
-                                  convert: converter(for: object))
+                                  convert: converter(for: object), resources: res)
             node.zPosition = 100 - CGFloat(nextObject % 5000) * 0.01
             node.alpha = 0
             addChild(node)
@@ -396,11 +656,16 @@ final class GameScene: SKScene {
     /// two objects touch. Timing follows the usual rule: each dot fades in 800 ms before the moment the player passes it.
     private func buildFollowPairs() {
         let objects = map.objects
-        guard objects.count > 1 else { return }
+        guard objects.count > 1 else { followNext = Int.max; return }
+        followPairs.removeAll(keepingCapacity: true)
+        followPairs.reserveCapacity(objects.count - 1)
         let spacing = followSpacing
         for i in 0..<(objects.count - 1) {
             let a = objects[i], b = objects[i + 1]
-            if a.isSpinner || b.isSpinner || b.comboNumber == 1 { followPairs.append(FollowPair(from: .zero, to: .zero, start: 0, duration: 0, count: 0)); continue }
+            if a.isSpinner || b.isSpinner || b.comboNumber == 1 {
+                followPairs.append(FollowPair(from: .zero, to: .zero, start: 0, duration: 0, count: 0))
+                continue
+            }
             let from = converter(for: a)(a.endPosition), to = converter(for: b)(b.position)
             let distance = hypot(to.x - from.x, to.y - from.y)
             let lead = radius
@@ -411,7 +676,8 @@ final class GameScene: SKScene {
     }
 
     private func updateFollowPoints(_ now: Double) {
-        if followPairs.isEmpty && followNext == 0 { buildFollowPairs(); if followPairs.isEmpty { followNext = Int.max; return } }
+        if followNext == Int.max { return }
+        let spec = followPointSpec ?? Assets.textureAndSize("followpoint")
         // Create pairs whose first dot is about to appear.
         while followNext < followPairs.count, followPairs[followNext].start - 800 <= now {
             var pair = followPairs[followNext]
@@ -421,39 +687,56 @@ final class GameScene: SKScene {
                 let ux = dx / distance, uy = dy / distance
                 let spacing = followSpacing
                 let lead = radius + (distance - 2 * radius - CGFloat(pair.count - 1) * spacing) / 2
+                let angle = atan2(dy, dx)
+                pair.dots.reserveCapacity(pair.count)
                 for k in 0..<pair.count {
-                    let dot = Assets.sprite("followpoint")
-                    dot.setScale(dot.xScale * 1.6)
+                    let dot = SKSpriteNode(texture: spec.0, size: spec.1)
+                    dot.setScale(1.6)
                     let d = lead + CGFloat(k) * spacing
                     dot.position = CGPoint(x: pair.from.x + ux * d, y: pair.from.y + uy * d)
-                    dot.zRotation = atan2(dy, dx)
+                    dot.zRotation = angle
                     dot.zPosition = 50
                     dot.alpha = 0
+                    dot.isHidden = true
                     addChild(dot)
                     pair.dots.append(dot)
                 }
+                activeFollowIndices.append(followNext)
             }
             pair.made = true
             followPairs[followNext] = pair
             followNext += 1
         }
-        // Update live pairs (the few most recent ones).
-        var i = max(0, followNext - 12)
-        while i < followNext {
-            let pair = followPairs[i]
-            if pair.made, !pair.dots.isEmpty {
-                var alive = false
-                for (k, dot) in pair.dots.enumerated() {
-                    let fraction = Double(k + 1) / Double(pair.count + 1)
-                    let out = pair.start + fraction * pair.duration
-                    let t = now - (out - 800)
-                    if now > out + 200 { dot.alpha = 0; continue }
-                    alive = true
-                    dot.alpha = CGFloat(t < 0 ? 0 : t < 400 ? t / 400 : now < out ? 1 : 1 - (now - out) / 200)
+        // Update all live pairs and remove finished ones (fixes node leak on dense streams).
+        var idx = 0
+        while idx < activeFollowIndices.count {
+            let pairIndex = activeFollowIndices[idx]
+            let pair = followPairs[pairIndex]
+            var alive = false
+            for (k, dot) in pair.dots.enumerated() {
+                let fraction = Double(k + 1) / Double(pair.count + 1)
+                let out = pair.start + fraction * pair.duration
+                let t = now - (out - 800)
+                if now > out + 200 {
+                    if !dot.isHidden { dot.isHidden = true; dot.alpha = 0 }
+                    continue
                 }
-                if !alive { pair.dots.forEach { $0.removeFromParent() }; followPairs[i].dots = [] }
+                alive = true
+                let a = CGFloat(t < 0 ? 0 : t < 400 ? t / 400 : now < out ? 1 : 1 - (now - out) / 200)
+                if a <= 0.001 {
+                    if !dot.isHidden { dot.isHidden = true }
+                } else {
+                    if dot.isHidden { dot.isHidden = false }
+                    dot.alpha = a
+                }
             }
-            i += 1
+            if !alive {
+                pair.dots.forEach { $0.removeFromParent() }
+                followPairs[pairIndex].dots = []
+                activeFollowIndices.remove(at: idx)
+            } else {
+                idx += 1
+            }
         }
     }
 
@@ -468,7 +751,7 @@ final class GameScene: SKScene {
             breakIndex += 1; inBreak = false; breakIconShown = false
             hideArrows()
             healthBackground?.alpha = 1
-            backgroundNode?.alpha = 1 - cfg.dim
+            backgroundNode?.alpha = 1 - cachedDim
         }
         guard breakIndex < map.breaks.count else { return }
         let b = map.breaks[breakIndex]
@@ -477,7 +760,7 @@ final class GameScene: SKScene {
         let length = b.end - b.start
         // The health bar is hidden for the whole break and returns when play resumes.
         healthBackground?.alpha = 0
-        let base = 1 - cfg.dim
+        let base = 1 - cachedDim
         let bright = min(1, base + 0.3)
         // Brighten when the break starts, then ease back to the set brightness before play resumes.
         let fadeIn = min(500, length / 3), fadeOut = min(1000, length / 2)
@@ -502,11 +785,10 @@ final class GameScene: SKScene {
         // Warning arrows flash during the last second so the player knows play is about to resume.
         if length >= 1500, now >= b.end - 1000 {
             if arrowNodes.isEmpty {
-                // Four arrows, one in each corner, all pointing in toward the playfield.
                 for side in [-1, 1] {
                     for row in [0.2, 0.8] {
                         let arrow = Assets.nativeSprite("play-warningarrow")
-                        let fit = min(1, size.width * 0.12 / arrow.size.width)
+                        let fit = min(1, size.width * 0.12 / max(1, arrow.size.width))
                         arrow.setScale(fit)
                         arrow.xScale = (side < 0 ? 1 : -1) * abs(arrow.xScale)
                         arrow.position = CGPoint(x: size.width / 2 + CGFloat(side) * size.width * 0.385, y: size.height * CGFloat(row))
@@ -574,17 +856,21 @@ final class GameScene: SKScene {
     }
 
     private func isOver(_ p: CGPoint, radius: CGFloat, positions: [CGPoint]) -> Bool {
-        positions.contains { hypot($0.x - p.x, $0.y - p.y) <= radius }
+        let r2 = radius * radius
+        for c in positions {
+            let dx = c.x - p.x, dy = c.y - p.y
+            if dx * dx + dy * dy <= r2 { return true }
+        }
+        return false
     }
 
-    private func updateCursors(_ virtual: CGPoint?) {
-        guard cfg.showCursor else { return }
-        let down = downPositions(virtual)
+    private func updateCursors(_ down: [CGPoint]) {
+        guard cachedShowCursor else { return }
         while cursorNodes.count < down.count {
             let node = Assets.sprite("cursor")
-            node.setScale(cfg.cursorScale)
+            node.setScale(cachedCursorScale)
             node.zPosition = 800
-            if Assets.hasCustom("cursormiddle") {
+            if cachedHasCursorMiddle {
                 let middle = Assets.sprite("cursormiddle")
                 middle.zPosition = 0.01
                 node.addChild(middle)
@@ -593,35 +879,39 @@ final class GameScene: SKScene {
             cursorNodes.append(node)
         }
         for (i, node) in cursorNodes.enumerated() {
-            node.isHidden = i >= down.count
+            let shouldHide = i >= down.count
+            if node.isHidden != shouldHide { node.isHidden = shouldHide }
             guard i < down.count else { lastTrail[i] = nil; continue }
             let target = down[i]
-            if lastTrail[i] == nil, Assets.hasCustom("cursor-ripple") {
+            if lastTrail[i] == nil, cachedHasCursorRipple {
                 let ripple = Assets.sprite("cursor-ripple")
                 ripple.position = target
                 ripple.zPosition = 790
-                ripple.setScale(cfg.cursorScale * 0.5)
+                ripple.setScale(cachedCursorScale * 0.5)
                 ripple.alpha = 0.8
                 addChild(ripple)
-                ripple.run(.sequence([.group([.scale(to: cfg.cursorScale * 1.4, duration: 0.3),
+                ripple.run(.sequence([.group([.scale(to: cachedCursorScale * 1.4, duration: 0.3),
                                               .fadeOut(withDuration: 0.3)]), .removeFromParent()]))
             }
-            if Settings.shared.bool("cursortrail"), Assets.hasCustom("cursortrail") {
+            if cachedCursorTrail, !trailPool.isEmpty {
                 let from = lastTrail[i] ?? target
                 let distance = hypot(target.x - from.x, target.y - from.y)
-                if distance > 10 {
-                    let steps = min(6, Int(distance / 10))
+                if distance > 12 {
+                    let steps = min(4, Int(distance / 12))
                     for k in 1...steps {
                         let t = CGFloat(k) / CGFloat(steps)
-                        let dot = Assets.sprite("cursortrail")
+                        let dot = trailPool[trailCursor]
+                        trailCursor = (trailCursor + 1) % trailPool.count
+                        dot.removeAllActions()
                         dot.position = CGPoint(x: from.x + (target.x - from.x) * t, y: from.y + (target.y - from.y) * t)
-                        dot.setScale(cfg.cursorScale)
-                        dot.zPosition = 780
-                        addChild(dot)
-                        dot.run(.sequence([.fadeOut(withDuration: 0.25), .removeFromParent()]))
+                        dot.alpha = 1
+                        dot.isHidden = false
+                        dot.run(trailFadeAction)
                     }
                     lastTrail[i] = target
-                } else if lastTrail[i] == nil { lastTrail[i] = target }
+                } else if lastTrail[i] == nil {
+                    lastTrail[i] = target
+                }
             } else {
                 lastTrail[i] = target
             }
@@ -631,38 +921,31 @@ final class GameScene: SKScene {
 
     // MARK: hit logic
 
-    /// True when every earlier object has had its head judged, so this one may be hit (note lock).
-    private func unlocked(_ node: ObjectNode) -> Bool {
-        for other in active {
-            if other === node { return true }
-            if !other.headJudged && !other.object.isSpinner { return false }
-        }
-        return true
-    }
-
     private func manualTap(_ p: CGPoint, now: Double) {
+        let r2 = radius * radius
         for node in active where !node.object.isSpinner && !node.headJudged {
-            guard unlocked(node) else { return }
-            guard hypot(node.headPosition.x - p.x, node.headPosition.y - p.y) <= radius else { continue }
-            let offset = now - node.object.time
-            guard abs(offset) <= hitWindow.meh else { return }
-            node.pendingResult = hitWindow.result(for: offset)
+            let dx = node.headPosition.x - p.x, dy = node.headPosition.y - p.y
+            if dx * dx + dy * dy <= r2 {
+                let offset = now - node.object.time
+                guard abs(offset) <= hitWindow.meh else { return }
+                node.pendingResult = hitWindow.result(for: offset)
+                return
+            }
+            // Note lock: first unjudged non-spinner object blocks taps on later objects.
             return
         }
     }
 
     /// Advances one object. Returns true when it is finished and should be removed.
-    private func step(_ node: ObjectNode, now: Double, virtual: CGPoint?) -> Bool {
+    private func step(_ node: ObjectNode, now: Double, positions: [CGPoint], downs: [CGPoint],
+                      relax: Bool, isUnlocked: Bool) -> Bool {
         let object = node.object
-        let positions = cursorPositions(virtual)
-        let downs = downPositions(virtual)
-        let relax = mods.relaxLike
 
         switch object.kind {
         case .circle:
             var result: Int?
             if relax {
-                if now >= object.time, unlocked(node),
+                if now >= object.time, isUnlocked,
                    isOver(node.headPosition, radius: radius, positions: positions) {
                     result = hitWindow.result(for: now - object.time)
                 }
@@ -680,7 +963,7 @@ final class GameScene: SKScene {
             if !node.headJudged {
                 var hit: Bool?
                 if relax {
-                    if now >= object.time, unlocked(node), isOver(node.headPosition, radius: radius, positions: positions) {
+                    if now >= object.time, isUnlocked, isOver(node.headPosition, radius: radius, positions: positions) {
                         hit = now - object.time <= hitWindow.meh
                     }
                 } else if let result = node.pendingResult {
@@ -695,7 +978,7 @@ final class GameScene: SKScene {
                         health.sliderPoint(hit: true, value: 30)
                         playHit(object, edge: 0)
                         node.headHit()
-                        vibrate(cfg.vibrateSlider)
+                        vibrate(cachedVibrateSlider)
                         showJudgement(300, at: node.headPosition, small: true)
                     } else {
                         score.breakCombo()
@@ -703,7 +986,6 @@ final class GameScene: SKScene {
                         health.sliderPoint(hit: false, value: 30)
                         node.headMissed()
                     }
-                    refreshHUD()
                 }
             }
             if now >= object.time {
@@ -711,7 +993,7 @@ final class GameScene: SKScene {
                 let span = min(spans - 1, Int(elapsed / spanDuration))
                 var progress = elapsed / spanDuration - Double(span)
                 if span % 2 == 1 { progress = 1 - progress }
-                let position = converter(for: object)(path.position(at: progress))
+                let position = node.convert(path.position(at: progress))
                 let reach = node.tracking ? radius * 2 : radius
                 node.tracking = node.headJudged && isOver(position, radius: reach, positions: downs)
                 node.placeBall(at: position)
@@ -727,7 +1009,7 @@ final class GameScene: SKScene {
                         } else {
                             playHit(object, edge: e.edge)
                         }
-                        vibrate(cfg.vibrateSlider)
+                        vibrate(cachedVibrateSlider)
                     } else {
                         score.breakCombo()
                         sliderBreaks += 1
@@ -735,7 +1017,6 @@ final class GameScene: SKScene {
                     }
                     node.eventHandled(node.nextEvent, hit: node.tracking)
                     node.nextEvent += 1
-                    refreshHUD()
                 }
                 if node.headJudged, node.nextEvent == node.events.count {
                     node.tracking = false
@@ -777,7 +1058,7 @@ final class GameScene: SKScene {
                 Sounds.shared.play("spinnerbonus")
             }
             view.update(rotation: delta, progress: rotations / needed, cleared: rotations >= needed)
-            if delta != 0 { vibrate(cfg.vibrateSpinner, throttle: true) }
+            if delta != 0 { vibrate(cachedVibrateSpinner, throttle: true) }
             if now >= end {
                 let ratio = rotations / needed
                 complete(node, result: ratio >= 1 ? 300 : ratio >= 0.9 ? 100 : ratio >= 0.75 ? 50 : 0)
@@ -808,7 +1089,7 @@ final class GameScene: SKScene {
             if !object.isSlider {
                 playHit(object, edge: 0)
                 node.headHit()
-                vibrate(cfg.vibrateCircle)
+                vibrate(cachedVibrateCircle)
             }
         }
         let at = position ?? node.headPosition
@@ -822,19 +1103,18 @@ final class GameScene: SKScene {
             else if result == 100, clean { variant = "hit100k" }
             if variant != "hit\(result)" { Sounds.shared.play(variant) }
         }
-        if object.endsCombo { comboResults.removeAll() }
+        if object.endsCombo { comboResults.removeAll(keepingCapacity: true) }
         showJudgement(result, at: at, sprite: variant)
         if result > 0 { burstParticles(result, at: at) }
-        if cfg.lighting, result > 0 {
-            let light = Assets.sprite("lighting")
+        if cachedLighting, result > 0, let spec = lightingSpec {
+            let light = SKSpriteNode(texture: spec.0, size: spec.1)
             light.blendMode = .add
             light.position = at
             light.setScale(objectScale * 2.5)
             light.zPosition = 250
             addChild(light)
-            light.run(.sequence([.fadeOut(withDuration: 0.25), .removeFromParent()]))
+            light.run(lightingFadeAction)
         }
-        refreshHUD()
     }
 
     private var comboResults: [Int] = []
@@ -842,10 +1122,9 @@ final class GameScene: SKScene {
 
     /// Skins can ship particle50/100/300 (a little spray on each hit).
     private func burstParticles(_ result: Int, at p: CGPoint) {
-        let name = "particle\(result)"
-        guard Assets.hasCustom(name) else { return }
+        guard let spec = particleSpecs[result] else { return }
         for i in 0..<6 {
-            let dot = Assets.nativeSprite(name)
+            let dot = SKSpriteNode(texture: spec.0, size: spec.1)
             dot.position = p
             dot.zPosition = 280
             addChild(dot)
@@ -861,11 +1140,12 @@ final class GameScene: SKScene {
         let combo = score.combo
         defer { lastBurstCombo = combo }
         guard combo > lastBurstCombo, combo / 30 > lastBurstCombo / 30, combo >= 30,
-              Assets.hasCustom("comboburst") else { return }
+              cachedHasComboBurst else { return }
         let burst = Assets.nativeSprite("comboburst")
         burst.anchorPoint = CGPoint(x: 0, y: 0)
         burst.position = CGPoint(x: -burst.size.width, y: 0)
-        burst.zPosition = 90
+        // Below hit-object z-band (50..100) so it never splits hit-object draw batching.
+        burst.zPosition = 45
         addChild(burst)
         burst.run(.sequence([.moveTo(x: 0, duration: 0.25), .wait(forDuration: 0.6),
                              .group([.fadeOut(withDuration: 0.4), .moveTo(x: -burst.size.width, duration: 0.4)]),
@@ -880,20 +1160,13 @@ final class GameScene: SKScene {
         sprite.zPosition = 300
         sprite.setScale(objectScale * 0.5)
         addChild(sprite)
-        if result == 0 {
-            sprite.run(.sequence([.group([.scale(to: objectScale * 0.9, duration: 0.15),
-                                          .moveBy(x: 0, y: -radius * 0.4, duration: 0.6)]),
-                                  .fadeOut(withDuration: 0.2), .removeFromParent()]))
-        } else {
-            sprite.run(.sequence([.scale(to: objectScale * 0.85, duration: 0.12),
-                                  .wait(forDuration: 0.35), .fadeOut(withDuration: 0.25), .removeFromParent()]))
-        }
+        sprite.run(result == 0 ? hitMissAction : hitGoodAction)
     }
 
     private func vibrate(_ enabled: Bool, throttle: Bool = false) {
         guard enabled, let haptics else { return }
         if throttle, frames % 6 != 0 { return }
-        haptics.impactOccurred(intensity: cfg.vibrateIntensity)
+        haptics.impactOccurred(intensity: cachedVibrateIntensity)
     }
 
     // MARK: sound
@@ -925,9 +1198,9 @@ final class GameScene: SKScene {
             else { Sounds.shared.play(base, volume: volume) }
         }
         play(normal, "hitnormal")
-        for (bit, what) in [(2, "hitwhistle"), (4, "hitfinish"), (8, "hitclap")] where sound & bit != 0 {
-            play(addition, what)
-        }
+        if sound & 2 != 0 { play(addition, "hitwhistle") }
+        if sound & 4 != 0 { play(addition, "hitfinish") }
+        if sound & 8 != 0 { play(addition, "hitclap") }
     }
 
     private func updateSlideSound() {
@@ -941,31 +1214,30 @@ final class GameScene: SKScene {
     // MARK: HUD
 
     private func refreshHUD(force: Bool = false) {
+        var statsChanged = force
         if force || score.total != displayedScore {
             displayedScore = score.total
-            scoreNode.removeAllChildren()
-            scoreNode.addChild(Assets.number(String(format: "%08d", score.total), prefix: Skin.config.scorePrefix,
-                                             scale: 0.85, align: .right))
+            scoreRow.setText(String(format: "%08d", score.total))
+            statsChanged = true
         }
         if force || abs(score.accuracy - displayedAccuracy) > 0.00001 {
             displayedAccuracy = score.accuracy
-            accuracyNode.removeAllChildren()
-            accuracyNode.addChild(Assets.number(String(format: "%.2f%%", score.accuracy * 100),
-                                                prefix: Skin.config.scorePrefix, scale: 0.55, align: .right))
+            accuracyRow.setText(String(format: "%.2f%%", score.accuracy * 100))
+            statsChanged = true
         }
         if force || score.combo != displayedCombo {
             let grew = score.combo > displayedCombo
             displayedCombo = score.combo
-            comboNode.removeAllChildren()
-            let number = Assets.number("\(score.combo)x", prefix: Skin.config.scorePrefix, scale: 1.1, align: .left)
-            comboNode.addChild(number)
-            if cfg.comboAnim, grew {
-                number.setScale(1.25)
-                number.run(.scale(to: 1, duration: 0.12))
+            comboRow.setText("\(score.combo)x")
+            if cachedComboAnim, grew {
+                comboRow.removeAllActions()
+                comboRow.setScale(1.25)
+                comboRow.run(comboPopAction)
             }
+            statsChanged = true
         }
         updateHealthBar()
-        if cfg.showStats {
+        if cachedShowStats, statsChanged {
             statsLabel.text = "300:\(score.n300)  100:\(score.n100)  50:\(score.n50)  X:\(score.misses)"
         }
     }
