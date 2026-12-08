@@ -10,14 +10,18 @@ enum Assets {
 
     private static var textures: [String: SKTexture] = [:]
     private static var sizes: [String: CGSize] = [:]
+    private static var nativeSizes: [String: CGSize] = [:]
     private static var customCache: [String: URL?] = [:]
     private static var bundleCache: [String: Bool] = [:]
+    private static var frameNameCache: [String: [String]] = [:]
 
     static func resetCache() {
         textures.removeAll()
         sizes.removeAll()
+        nativeSizes.removeAll()
         customCache.removeAll()
         bundleCache.removeAll()
+        frameNameCache.removeAll()
     }
 
     private static func bundlePath(_ name: String) -> String? {
@@ -60,11 +64,12 @@ enum Assets {
 
     /// Size the image really has (an @2x image counts half), used for HUD pieces that skins resize.
     static func nativeSize(_ name: String) -> CGSize {
-        if let url = customFile(name), let image = UIImage(contentsOfFile: url.path), let cg = image.cgImage {
-            let f: CGFloat = url.lastPathComponent.contains("@2x") ? 2 : 1
-            return CGSize(width: CGFloat(cg.width) / f, height: CGFloat(cg.height) / f)
-        }
-        return size(name)
+        if let cached = nativeSizes[name] { return cached }
+        _ = texture(name)
+        if let cached = nativeSizes[name] { return cached }
+        let fallback = size(name)
+        nativeSizes[name] = fallback
+        return fallback
     }
 
     static func nativeSprite(_ name: String) -> SKSpriteNode {
@@ -73,39 +78,54 @@ enum Assets {
 
     /// Names of an animation's frames, preferring the skin: name0, name1, ..., then a single name.
     static func frameNames(_ prefix: String, separator: String = "") -> [String] {
+        let key = "\(prefix)\u{0}\(separator)"
+        if let cached = frameNameCache[key] { return cached }
         for custom in [true, false] {
             func has(_ n: String) -> Bool { custom ? hasCustom(n) : inBundle(n) }
             var names: [String] = []
             var i = 0
             while has("\(prefix)\(separator)\(i)") { names.append("\(prefix)\(separator)\(i)"); i += 1 }
             if names.isEmpty, has(prefix) { names = [prefix] }
-            if !names.isEmpty { return names }
+            if !names.isEmpty {
+                frameNameCache[key] = names
+                return names
+            }
         }
+        frameNameCache[key] = []
         return []
     }
 
     static func texture(_ name: String) -> SKTexture {
         if let t = textures[name] { return t }
         var texture = SKTexture()
-        var size = builtInSize(name)
+        var resolvedSize: CGSize?
+        var resolvedNative: CGSize?
         if let url = customFile(name), let image = UIImage(contentsOfFile: url.path), let cg = image.cgImage {
             texture = SKTexture(cgImage: normalized(cg))
             let px = CGSize(width: cg.width, height: cg.height)
             let factor: CGFloat = url.lastPathComponent.contains("@2x") ? 2 : 1
+            let native = CGSize(width: px.width / factor, height: px.height / factor)
+            resolvedNative = native
             if Settings.shared.string("skinScaling") == "resolution" {
                 // Resolution based: the image's own pixel size counts (an @2x image counts half), like osu! stable.
-                size = CGSize(width: px.width / factor, height: px.height / factor)
-            } else if let base = size {
+                resolvedSize = native
+            } else if let base = builtInSize(name) {
                 // Aspect based: keep the built-in width so any skin resolution gives the same layout.
-                size = CGSize(width: base.width, height: base.width * px.height / px.width)
+                resolvedSize = CGSize(width: base.width, height: base.width * px.height / max(1, px.width))
             } else {
-                size = CGSize(width: px.width / factor, height: px.height / factor)
+                resolvedSize = native
             }
         } else if let path = bundlePath(name), let image = UIImage(contentsOfFile: path) {
             texture = SKTexture(image: image)
+            if let cg = image.cgImage {
+                let s = CGSize(width: cg.width, height: cg.height)
+                resolvedSize = s
+                resolvedNative = s
+            }
         }
         textures[name] = texture
-        sizes[name] = size ?? .zero
+        sizes[name] = resolvedSize ?? .zero
+        nativeSizes[name] = resolvedNative ?? resolvedSize ?? .zero
         return texture
     }
 
@@ -124,8 +144,15 @@ enum Assets {
 
     /// Size in scene units of the (possibly customised) image.
     static func size(_ name: String) -> CGSize {
+        if let s = sizes[name] { return s }
         _ = texture(name)
         return sizes[name] ?? .zero
+    }
+
+    /// Returns cached texture and scene size together.
+    static func textureAndSize(_ name: String) -> (SKTexture, CGSize) {
+        let t = texture(name)
+        return (t, sizes[name] ?? .zero)
     }
 
     /// A skin image stretched to cover the whole screen (aspect kept, centred, edges cropped). Nil unless the skin has it.
@@ -141,14 +168,15 @@ enum Assets {
     }
 
     static func sprite(_ name: String) -> SKSpriteNode {
-        SKSpriteNode(texture: texture(name), size: size(name))
+        let pair = textureAndSize(name)
+        return SKSpriteNode(texture: pair.0, size: pair.1)
     }
 
     /// Frames of an animation (skin first).
     static func frames(_ prefix: String) -> [SKTexture] { frameNames(prefix).map(texture) }
 
-    /// Digits/symbols for HUD numbers and combo numbers.
-    static func glyph(_ c: Character, prefix: String) -> SKSpriteNode? {
+    /// Texture and size for one glyph character without allocating a sprite node.
+    static func glyphSpec(_ c: Character, prefix: String, fallbackPrefix: String? = nil) -> (SKTexture, CGSize)? {
         let suffix: String
         switch c {
         case ",": suffix = "comma"
@@ -159,8 +187,17 @@ enum Assets {
         default: return nil
         }
         var name = "\(prefix)-\(suffix)"
-        if !exists(name) { name = "\(prefix == Skin.config.hitCirclePrefix ? "default" : "score")-\(suffix)" }
-        return sprite(name)
+        if !exists(name) {
+            let fb = fallbackPrefix ?? (prefix == Skin.config.hitCirclePrefix ? "default" : "score")
+            name = "\(fb)-\(suffix)"
+        }
+        return textureAndSize(name)
+    }
+
+    /// Digits/symbols for HUD numbers and combo numbers.
+    static func glyph(_ c: Character, prefix: String) -> SKSpriteNode? {
+        guard let spec = glyphSpec(c, prefix: prefix) else { return nil }
+        return SKSpriteNode(texture: spec.0, size: spec.1)
     }
 
     /// A row of glyph sprites, centred (or left/right aligned) around x = 0.
