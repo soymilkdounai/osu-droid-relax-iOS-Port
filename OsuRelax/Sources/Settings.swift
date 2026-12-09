@@ -18,7 +18,7 @@ final class Settings {
 
     static let defaults: [String: Any] = [
         "bgmvolume": 100, "soundvolume": 100, "offset": 0, "musicpreview": true, "beatmapSounds": true,
-        "bgbrightness": 25, "keepBackgroundAspectRatio": false, "playfieldSize": 100,
+        "bgbrightness": 25, "keepBackgroundAspectRatio": false, "backgroundVideo": true, "playfieldSize": 100,
         "displayPlayfieldBorder": false, "hideInGameUI": false, "fps": true, "displayScoreStatistics": true,
         "showfirstapproachcircle": false, "useCustomColors": false,
         "combo1": 0x00CA00, "combo2": 0x127CFF, "combo3": 0xF21839, "combo4": 0xFFC000,
@@ -75,7 +75,7 @@ final class Settings {
 
 /// Snapshot of the gameplay settings, read once when a song starts.
 struct GameSettings {
-    let dim: CGFloat, keepAspect: Bool, playfield: CGFloat, border: Bool
+    let dim: CGFloat, keepAspect: Bool, backgroundVideo: Bool, playfield: CGFloat, border: Bool
     let hideUI: Bool, showFPS: Bool, showStats: Bool, firstApproach: Bool
     let customColors: [UIColor]?
     let showCursor: Bool, cursorScale: CGFloat
@@ -87,6 +87,7 @@ struct GameSettings {
     init(_ s: Settings = .shared) {
         dim = 1 - CGFloat(s.int("bgbrightness")) / 100
         keepAspect = s.bool("keepBackgroundAspectRatio")
+        backgroundVideo = s.bool("backgroundVideo")
         playfield = CGFloat(s.int("playfieldSize")) / 100
         border = s.bool("displayPlayfieldBorder")
         hideUI = s.bool("hideInGameUI")

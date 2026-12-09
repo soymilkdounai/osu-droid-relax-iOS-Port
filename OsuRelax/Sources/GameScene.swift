@@ -1,6 +1,7 @@
 import UIKit
 import SpriteKit
 import AVFoundation
+import CoreMedia
 
 struct ResultData {
     var map: Beatmap
@@ -191,6 +192,15 @@ final class GameScene: SKScene {
     private var breakIndex = 0
     private var inBreak = false
     private var backgroundNode: SKSpriteNode?
+    // Background video playback (PC osu!-style)
+    private var videoPlayer: AVPlayer?
+    private var videoNode: SKVideoNode?
+    private var videoTempURL: URL?
+    private var videoDuration: Double = 0
+    private var videoStarted = false
+    private var videoEnded = false
+    private var videoReady = false
+    private var lastVideoSyncHost: CFTimeInterval = 0
     private var haptics: UIImpactFeedbackGenerator?
 
     private struct FollowPair {
@@ -415,6 +425,9 @@ final class GameScene: SKScene {
         // Pre-decode all hit sounds used by this beatmap into RAM buffers before gameplay starts.
         Sounds.shared.preload(collectBeatmapSounds())
 
+        // Prepare beatmap background video (if present and playable on iOS).
+        await prepareBackgroundVideo()
+
         loadingLabel.removeFromParent()
 
         let setOffset = Double(Library.sets.first { $0.folder == map.folder.lastPathComponent }?.offset ?? 0)
@@ -462,10 +475,206 @@ final class GameScene: SKScene {
 
     override func willMove(from view: SKView) {
         player?.stop()
+        cleanupBackgroundVideo()
         Sounds.shared.stopLoop()
         NotificationCenter.default.removeObserver(self)
         Assets.beatmapFolder = nil
         Sounds.shared.beatmapFolder = nil
+    }
+
+    // MARK: background video
+
+    private func resolveVideoURL(named rawName: String, in folder: URL) -> URL? {
+        let direct = folder.appendingPathComponent(rawName)
+        if FileManager.default.fileExists(atPath: direct.path) { return direct }
+        let target = rawName.lowercased()
+        let targetLast = (rawName as NSString).lastPathComponent.lowercased()
+        guard let enumerator = FileManager.default.enumerator(
+            at: folder,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else { return nil }
+        let basePath = folder.standardizedFileURL.path
+        var fallbackMatch: URL?
+        for case let fileURL as URL in enumerator {
+            let stdPath = fileURL.standardizedFileURL.path
+            let rel = stdPath.hasPrefix(basePath + "/")
+                ? String(stdPath.dropFirst(basePath.count + 1)).lowercased()
+                : fileURL.lastPathComponent.lowercased()
+            if rel == target { return fileURL }
+            if fallbackMatch == nil && fileURL.lastPathComponent.lowercased() == targetLast {
+                fallbackMatch = fileURL
+            }
+        }
+        return fallbackMatch
+    }
+
+    /// Many osu! beatmaps name H.264 MP4 videos with an ".avi" extension; iOS AVPlayer requires
+    /// an ".mp4" extension to open ISO-BMFF ("ftyp") containers, so create a zero-copy symlink.
+    private func playableVideoURL(from sourceURL: URL) -> (url: URL, tempURL: URL?) {
+        let ext = sourceURL.pathExtension.lowercased()
+        if ["mp4", "m4v", "mov"].contains(ext) {
+            return (sourceURL, nil)
+        }
+        guard let handle = try? FileHandle(forReadingFrom: sourceURL) else {
+            return (sourceURL, nil)
+        }
+        let header = handle.readData(ofLength: 16)
+        handle.closeFile()
+        let bytes = [UInt8](header)
+        if bytes.count >= 8,
+           bytes[4] == 0x66, bytes[5] == 0x74, bytes[6] == 0x79, bytes[7] == 0x70 {
+            let tmp = FileManager.default.temporaryDirectory
+                .appendingPathComponent("osurelax_vid_\(UUID().uuidString).mp4")
+            do {
+                try FileManager.default.createSymbolicLink(at: tmp, withDestinationURL: sourceURL)
+                return (tmp, tmp)
+            } catch {
+                do {
+                    try FileManager.default.linkItem(at: sourceURL, to: tmp)
+                    return (tmp, tmp)
+                } catch {
+                    return (sourceURL, nil)
+                }
+            }
+        }
+        return (sourceURL, nil)
+    }
+
+    @MainActor
+    private func prepareBackgroundVideo() async {
+        let enabled = UserDefaults.standard.object(forKey: "backgroundVideo") as? Bool ?? true
+        guard enabled, cachedDim < 0.99, let videoName = map.videoFile,
+              let sourceURL = resolveVideoURL(named: videoName, in: map.folder) else { return }
+
+        let resolved = playableVideoURL(from: sourceURL)
+        let asset = AVURLAsset(url: resolved.url)
+
+        let playable: Bool
+        let durSec: Double
+        let naturalSize: CGSize
+
+        if #available(iOS 15.0, *) {
+            do {
+                let (isPlayable, duration, tracks) = try await asset.load(.isPlayable, .duration, .tracks)
+                playable = isPlayable
+                durSec = CMTimeGetSeconds(duration)
+                if let track = tracks.first(where: { $0.mediaType == .video }) {
+                    let (rawSize, transform) = try await track.load(.naturalSize, .preferredTransform)
+                    let rect = rawSize.applying(transform)
+                    naturalSize = CGSize(width: max(1, abs(rect.width)), height: max(1, abs(rect.height)))
+                } else {
+                    naturalSize = .zero
+                }
+            } catch {
+                if let tmp = resolved.tempURL { try? FileManager.default.removeItem(at: tmp) }
+                return
+            }
+        } else {
+            playable = asset.isPlayable
+            durSec = CMTimeGetSeconds(asset.duration)
+            if let track = asset.tracks(withMediaType: .video).first {
+                let rect = track.naturalSize.applying(track.preferredTransform)
+                naturalSize = CGSize(width: max(1, abs(rect.width)), height: max(1, abs(rect.height)))
+            } else {
+                naturalSize = .zero
+            }
+        }
+
+        guard playable, durSec.isFinite, durSec > 0.1, naturalSize.width > 1, naturalSize.height > 1 else {
+            if let tmp = resolved.tempURL { try? FileManager.default.removeItem(at: tmp) }
+            return
+        }
+
+        let item = AVPlayerItem(asset: asset)
+        item.preferredForwardBufferDuration = 1.0
+        for playerTrack in item.tracks where playerTrack.assetTrack?.mediaType == .audio {
+            playerTrack.isEnabled = false
+        }
+        let avPlayer = AVPlayer(playerItem: item)
+        avPlayer.isMuted = true
+        avPlayer.volume = 0
+        avPlayer.actionAtItemEnd = .pause
+        avPlayer.automaticallyWaitsToMinimizeStalling = false
+
+        let node = SKVideoNode(avPlayer: avPlayer)
+        let sx = size.width / naturalSize.width
+        let sy = size.height / naturalSize.height
+        let s = cfg.keepAspect ? min(sx, sy) : max(sx, sy)
+        node.size = CGSize(width: naturalSize.width * s, height: naturalSize.height * s)
+        node.position = CGPoint(x: size.width / 2, y: size.height / 2)
+        node.zPosition = -95
+        node.alpha = 1 - cachedDim
+        node.isHidden = true
+        addChild(node)
+
+        videoTempURL = resolved.tempURL
+        videoPlayer = avPlayer
+        videoNode = node
+        videoDuration = durSec
+        videoReady = true
+    }
+
+    private func updateBackgroundVideo(now: Double, forceSeek: Bool = false) {
+        guard videoReady, let vp = videoPlayer, let vn = videoNode else { return }
+        let targetSec = (now - map.videoOffset) / 1000.0
+        if targetSec < 0 {
+            if videoStarted {
+                vp.pause()
+                videoStarted = false
+            }
+            if !vn.isHidden { vn.isHidden = true }
+            return
+        }
+        if targetSec >= videoDuration - 0.05 {
+            if !videoEnded {
+                videoEnded = true
+                videoStarted = false
+                vp.pause()
+                vn.isHidden = true
+            }
+            return
+        }
+        videoEnded = false
+        let desiredRate = Float(mods.rate)
+        let host = CACurrentMediaTime()
+        if !videoStarted || forceSeek {
+            let target = CMTimeMakeWithSeconds(targetSec, preferredTimescale: 600)
+            let tol = CMTimeMakeWithSeconds(0.05, preferredTimescale: 600)
+            vp.seek(to: target, toleranceBefore: tol, toleranceAfter: tol)
+            vp.rate = desiredRate
+            if vn.isHidden { vn.isHidden = false }
+            videoStarted = true
+            lastVideoSyncHost = host
+            return
+        }
+        if host - lastVideoSyncHost >= 0.5 {
+            lastVideoSyncHost = host
+            let currentSec = CMTimeGetSeconds(vp.currentTime())
+            if currentSec.isFinite, abs(currentSec - targetSec) > 0.25 {
+                let target = CMTimeMakeWithSeconds(targetSec, preferredTimescale: 600)
+                let tol = CMTimeMakeWithSeconds(0.08, preferredTimescale: 600)
+                vp.seek(to: target, toleranceBefore: tol, toleranceAfter: tol)
+            }
+            if abs(vp.rate - desiredRate) > 0.01 {
+                vp.rate = desiredRate
+            }
+        }
+    }
+
+    private func cleanupBackgroundVideo() {
+        videoPlayer?.pause()
+        videoPlayer?.replaceCurrentItem(with: nil)
+        videoPlayer = nil
+        videoNode?.removeFromParent()
+        videoNode = nil
+        videoReady = false
+        videoStarted = false
+        videoEnded = false
+        if let tmp = videoTempURL {
+            try? FileManager.default.removeItem(at: tmp)
+            videoTempURL = nil
+        }
     }
 
     private func buildHUD() {
@@ -661,6 +870,7 @@ final class GameScene: SKScene {
         updateFollowPoints(now)
         updateComboBurst()
         processBreaks(now)
+        updateBackgroundVideo(now: now)
 
         if !inBreak, now > (map.objects.first?.time ?? 0) - 500 { health.drain(ms: dt) }
 
@@ -852,6 +1062,7 @@ final class GameScene: SKScene {
             hideArrows()
             healthBackground?.alpha = 1
             backgroundNode?.alpha = 1 - cachedDim
+            videoNode?.alpha = 1 - cachedDim
         }
         guard breakIndex < map.breaks.count else { return }
         let b = map.breaks[breakIndex]
@@ -869,7 +1080,9 @@ final class GameScene: SKScene {
         else if now > b.end - fadeOut { level = CGFloat((b.end - now) / max(1, fadeOut)) }
         else { level = 1 }
         level = max(0, min(1, level))
-        backgroundNode?.alpha = base + (bright - base) * level
+        let breakAlpha = base + (bright - base) * level
+        backgroundNode?.alpha = breakAlpha
+        videoNode?.alpha = breakAlpha
 
         if length > 2000, !breakIconShown, now >= b.start + length / 2 {
             breakIconShown = true
@@ -1473,6 +1686,7 @@ final class GameScene: SKScene {
         let first = map.objects.first?.time ?? 0
         player?.currentTime = max(0, first - 2500 + latency) / 1000
         lastAudio = -1
+        updateBackgroundVideo(now: songTime(), forceSeek: true)
         skipButton?.removeFromParent()
         skipButton = nil
     }
@@ -1503,10 +1717,13 @@ final class GameScene: SKScene {
 
     private func failAnimation() {
         let t = CACurrentMediaTime() - failStart
-        player?.rate = Float(max(0.3, mods.rate * (1 - t / 1.4)))
+        let slowed = Float(max(0.3, mods.rate * (1 - t / 1.4)))
+        player?.rate = slowed
+        if videoStarted { videoPlayer?.rate = slowed }
         player?.volume = Settings.shared.musicVolume * Float(max(0, 1 - t / 1.8))
         if t > 1.5, state == .failing {
             player?.stop()
+            videoPlayer?.pause()
             state = .failed
             showMenu(title: "Failed", canContinue: false)
         }
@@ -1519,6 +1736,7 @@ final class GameScene: SKScene {
         state = .paused
         pausedAt = CACurrentMediaTime()
         player?.pause()
+        videoPlayer?.pause()
         Sounds.shared.stopLoop()
         Sounds.shared.startLoop("pause-loop", volume: 0.8)
         showMenu(title: nil, canContinue: true)
@@ -1561,6 +1779,7 @@ final class GameScene: SKScene {
         if !audioStarted { startHost += CACurrentMediaTime() - pausedAt }
         if audioStarted { player?.play() }
         lastAudio = -1
+        if videoStarted { updateBackgroundVideo(now: songTime(), forceSeek: true) }
         state = .playing
     }
 
@@ -1570,6 +1789,7 @@ final class GameScene: SKScene {
         guard state == .playing else { return }
         state = .finished
         player?.stop()
+        videoPlayer?.pause()
         Sounds.shared.stopLoop()
         let hiddenLike = mods.has(.hidden)
         let akatsuki = Profile.performance(
