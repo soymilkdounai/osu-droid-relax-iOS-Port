@@ -352,7 +352,6 @@ final class GameScene: SKScene {
             }
         }
 
-        // Cache hit judgement sprite specs & pre-allocate reusable judgement nodes.
         let jNames = ["hit300", "hit300g", "hit300k", "hit100", "hit100k", "hit50", "hit0"]
         for jName in jNames where Assets.exists(jName) {
             judgementSpecs[jName] = Assets.textureAndSize(jName)
@@ -555,12 +554,17 @@ final class GameScene: SKScene {
 
     private func updateHealthBar(immediately: Bool = false) {
         let target = CGFloat(max(0, min(1, health.value)))
-        shownHealth = immediately ? target : shownHealth + (target - shownHealth) * 0.25
-        if immediately || abs(shownHealth - lastRenderedHealth) > 0.001 {
+        let nextShown = immediately ? target : shownHealth + (target - shownHealth) * 0.25
+        if abs(nextShown - target) < 0.002 {
+            shownHealth = target
+        } else {
+            shownHealth = nextShown
+        }
+        if immediately || abs(shownHealth - lastRenderedHealth) > 0.003 {
             lastRenderedHealth = shownHealth
             let clamped = max(0.001, min(1, shownHealth))
             if let base = healthFillBaseTexture {
-                healthFill.texture = SKTexture(rect: CGRect(x: 0, y: 0, width: clamped, height: 1), in: base)
+                healthFill.texture = clamped >= 0.999 ? base : SKTexture(rect: CGRect(x: 0, y: 0, width: clamped, height: 1), in: base)
             }
             healthFill.size = CGSize(width: healthFillSize.width * clamped, height: healthFillSize.height)
             healthMarker.position = CGPoint(x: healthOrigin.x + healthFillSize.width * shownHealth,
