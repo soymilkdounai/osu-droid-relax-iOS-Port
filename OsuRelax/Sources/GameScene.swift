@@ -152,6 +152,7 @@ final class GameScene: SKScene {
         .fadeOut(withDuration: 0.2),
         .removeFromParent()
     ])
+    private lazy var particleFadeAction: SKAction = .sequence([.fadeOut(withDuration: 0.4), .removeFromParent()])
 
     // HUD
     private let hud = SKNode()
@@ -317,11 +318,12 @@ final class GameScene: SKScene {
         Task { [weak self] in
             let url = await AudioLoader.playable(audio)
             guard let self else { return }
-            self.begin(audioURL: url)
+            await self.begin(audioURL: url)
         }
     }
 
-    private func begin(audioURL: URL?) {
+    @MainActor
+    private func begin(audioURL: URL?) async {
         guard state == .loading else { return }
         guard let audioURL, let p = try? AVAudioPlayer(contentsOf: audioURL) else {
             loadingLabel.text = L10n.t("无法播放此歌曲音频。\n点击屏幕返回。", "This song's audio could not be played.\nTap to go back.")
@@ -374,7 +376,10 @@ final class GameScene: SKScene {
         names += ["\(Skin.config.scorePrefix)-dot", "\(Skin.config.scorePrefix)-percent", "\(Skin.config.scorePrefix)-x",
                   "score-dot", "score-percent", "score-x"]
         let texturesToPreload = names.filter(Assets.exists).map(Assets.texture)
-        SKTexture.preload(texturesToPreload) {}
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            if texturesToPreload.isEmpty { cont.resume(); return }
+            SKTexture.preload(texturesToPreload) { cont.resume() }
+        }
 
         // Pre-build follow pairs before frame 1 so the first frame never hitches.
         buildFollowPairs()
@@ -729,6 +734,7 @@ final class GameScene: SKScene {
         followPairs.removeAll(keepingCapacity: true)
         followPairs.reserveCapacity(objects.count - 1)
         let spacing = followSpacing
+        let spec = followPointSpec ?? Assets.textureAndSize("followpoint")
         for i in 0..<(objects.count - 1) {
             let a = objects[i], b = objects[i + 1]
             if a.isSpinner || b.isSpinner || b.comboNumber == 1 {
@@ -737,46 +743,41 @@ final class GameScene: SKScene {
             }
             let from = converter(for: a)(a.endPosition), to = converter(for: b)(b.position)
             let distance = hypot(to.x - from.x, to.y - from.y)
-            let lead = radius
-            let usable = distance - 2 * lead
-            let count = distance <= 2 * radius ? 0 : Int(usable / spacing)
-            followPairs.append(FollowPair(from: from, to: to, start: a.endTime, duration: max(1, b.time - a.endTime), count: max(0, count)))
-        }
-    }
-
-    private func updateFollowPoints(_ now: Double) {
-        if followNext == Int.max { return }
-        let spec = followPointSpec ?? Assets.textureAndSize("followpoint")
-        // Create pairs whose first dot is about to appear.
-        while followNext < followPairs.count, followPairs[followNext].start - 800 <= now {
-            var pair = followPairs[followNext]
-            if pair.count > 0 {
-                let dx = pair.to.x - pair.from.x, dy = pair.to.y - pair.from.y
-                let distance = hypot(dx, dy)
+            let usable = distance - 2 * radius
+            let count = max(0, distance <= 2 * radius ? 0 : Int(usable / spacing))
+            var dots: [SKSpriteNode] = []
+            if count > 0 {
+                let dx = to.x - from.x, dy = to.y - from.y
                 let ux = dx / distance, uy = dy / distance
-                let spacing = followSpacing
-                let lead = radius + (distance - 2 * radius - CGFloat(pair.count - 1) * spacing) / 2
+                let lead = radius + (distance - 2 * radius - CGFloat(count - 1) * spacing) / 2
                 let angle = atan2(dy, dx)
-                pair.dots.reserveCapacity(pair.count)
-                for k in 0..<pair.count {
+                dots.reserveCapacity(count)
+                for k in 0..<count {
                     let dot = SKSpriteNode(texture: spec.0, size: spec.1)
                     dot.setScale(1.6)
                     let d = lead + CGFloat(k) * spacing
-                    dot.position = CGPoint(x: pair.from.x + ux * d, y: pair.from.y + uy * d)
+                    dot.position = CGPoint(x: from.x + ux * d, y: from.y + uy * d)
                     dot.zRotation = angle
                     dot.zPosition = 50
                     dot.alpha = 0
                     dot.isHidden = true
                     addChild(dot)
-                    pair.dots.append(dot)
+                    dots.append(dot)
                 }
+            }
+            followPairs.append(FollowPair(from: from, to: to, start: a.endTime, duration: max(1, b.time - a.endTime), count: count, dots: dots))
+        }
+    }
+
+    private func updateFollowPoints(_ now: Double) {
+        if followNext == Int.max { return }
+        while followNext < followPairs.count, followPairs[followNext].start - 800 <= now {
+            if followPairs[followNext].count > 0 {
                 activeFollowIndices.append(followNext)
             }
-            pair.made = true
-            followPairs[followNext] = pair
+            followPairs[followNext].made = true
             followNext += 1
         }
-        // Update all live pairs and remove finished ones (fixes node leak on dense streams).
         var idx = 0
         while idx < activeFollowIndices.count {
             let pairIndex = activeFollowIndices[idx]
@@ -800,8 +801,10 @@ final class GameScene: SKScene {
                 }
             }
             if !alive {
-                pair.dots.forEach { $0.removeFromParent() }
-                followPairs[pairIndex].dots = []
+                for dot in pair.dots where !dot.isHidden {
+                    dot.isHidden = true
+                    dot.alpha = 0
+                }
                 activeFollowIndices.remove(at: idx)
             } else {
                 idx += 1
@@ -1002,12 +1005,17 @@ final class GameScene: SKScene {
     }
 
     private func recordReplayFrameIfNeeded(now: Double) {
+        let cursorCount = input.cursors.count
+        if cursorCount == 0 && lastRecordedCursors.isEmpty { return }
         if fingerSlotMap.count > 64 {
-            let liveKeys = Set(input.cursors.keys)
-            fingerSlotMap = fingerSlotMap.filter { liveKeys.contains($0.key) }
+            for key in fingerSlotMap.keys where input.cursors[key] == nil {
+                fingerSlotMap.removeValue(forKey: key)
+            }
         }
         var current: [ReplayCursor] = []
-        current.reserveCapacity(input.cursors.count)
+        current.reserveCapacity(cursorCount)
+        let s = max(0.001, fieldScale)
+        let halfW = size.width / 2, halfH = size.height / 2
         for (oid, cursor) in input.cursors {
             let slot: Int
             if let existing = fingerSlotMap[oid] {
@@ -1017,10 +1025,13 @@ final class GameScene: SKScene {
                 nextFingerSlot += 1
                 fingerSlotMap[oid] = slot
             }
-            let (rx, ry) = toReplayCoord(cursor.position)
+            let rx = Float((cursor.position.x - halfW) / s)
+            let ry = Float((cursor.position.y - halfH) / s)
             current.append(ReplayCursor(id: slot, x: rx, y: ry, down: cursor.isDown))
         }
-        current.sort { $0.id < $1.id }
+        if current.count > 1 {
+            current.sort { $0.id < $1.id }
+        }
 
         var shouldRecord = false
         if current.count != lastRecordedCursors.count {
@@ -1288,8 +1299,8 @@ final class GameScene: SKScene {
             addChild(dot)
             let angle = CGFloat(i) / 6 * .pi * 2 + CGFloat.random(in: 0...0.5)
             let distance = radius * CGFloat.random(in: 0.7...1.3)
-            dot.run(.sequence([.group([.moveBy(x: cos(angle) * distance, y: sin(angle) * distance, duration: 0.4),
-                                       .fadeOut(withDuration: 0.4)]), .removeFromParent()]))
+            dot.run(.group([.moveBy(x: cos(angle) * distance, y: sin(angle) * distance, duration: 0.4),
+                            particleFadeAction]))
         }
     }
 
