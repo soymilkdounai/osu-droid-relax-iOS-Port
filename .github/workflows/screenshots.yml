@@ -2,7 +2,7 @@ name: iPhone and iPad screenshots
 on: workflow_dispatch
 jobs:
   shots:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - name: Fetch Ogg Vorbis decoder
