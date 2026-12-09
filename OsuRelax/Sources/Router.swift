@@ -62,12 +62,12 @@ final class Router {
         guard parts.count == 2,
               let set = Library.sets.first(where: { $0.folder == parts[0] }),
               let diff = set.diffs.first(where: { $0.file == parts[1] }) else {
-            alert("Beatmap file not found on device. It may have been deleted.")
+            alert(L10n.t("设备中未找到该谱面文件，可能已被删除。", "Beatmap file not found on device. It may have been deleted."))
             return
         }
         do {
             let map = try Beatmap.load(set.fileURL(diff))
-            let stars = record.stars ?? diff.stars ?? droidStarRating(for: map) ?? 3
+            let stars = record.stars ?? (diff.stars > 0 ? diff.stars : (droidStarRating(for: map) ?? 3))
             let actualPP = Profile.performance(stars: stars, accuracy: record.accuracy,
                                                misses: record.misses, mods: record.mods)
             let fcPP = Profile.fcPerformance(stars: stars, n300: record.n300, n100: record.n100,
@@ -92,6 +92,7 @@ final class Router {
                 pp: actualPP,
                 fcPP: fcPP,
                 bpRank: Profile.bpRank(forMapKey: record.map),
+                date: record.date,
                 replayFile: record.replayFile,
                 isReplay: false,
                 isHistorical: true,
@@ -101,7 +102,7 @@ final class Router {
                 skView?.presentScene(ResultsScene(size: sceneSize, data: data), transition: .fade(withDuration: 0.4))
             }
         } catch {
-            alert("This beatmap can't be loaded: \(error.localizedDescription)")
+            alert(L10n.t("无法加载此谱面：\(error.localizedDescription)", "This beatmap can't be loaded: \(error.localizedDescription)"))
         }
     }
 
@@ -125,7 +126,7 @@ final class Router {
 
     func alert(_ message: String) {
         let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "OK", style: .default))
+        alert.addAction(UIAlertAction(title: L10n.t("确定", "OK"), style: .default))
         (host?.presentedViewController ?? host)?.present(alert, animated: true)
     }
 }

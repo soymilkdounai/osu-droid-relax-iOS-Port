@@ -202,7 +202,7 @@ final class BestPerformanceController: UIViewController, UITableViewDataSource, 
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        title = "Best Performance (BP)"
+        title = L10n.t("BP 排行榜", "Best Performance (BP)")
         view.backgroundColor = UIColor(red: 0.06, green: 0.07, blue: 0.10, alpha: 1)
 
         let navAppearance = UINavigationBarAppearance()
@@ -214,7 +214,7 @@ final class BestPerformanceController: UIViewController, UITableViewDataSource, 
         navigationController?.navigationBar.tintColor = UIColor(red: 0.45, green: 0.80, blue: 1.0, alpha: 1)
 
         navigationItem.leftBarButtonItem = UIBarButtonItem(barButtonSystemItem: .done, target: self, action: #selector(closeTapped))
-        navigationItem.rightBarButtonItem = UIBarButtonItem(title: "Settings", style: .plain, target: self, action: #selector(settingsTapped))
+        navigationItem.rightBarButtonItem = UIBarButtonItem(title: L10n.t("设置", "Settings"), style: .plain, target: self, action: #selector(settingsTapped))
 
         tableView.translatesAutoresizingMaskIntoConstraints = false
         tableView.backgroundColor = .clear
@@ -233,7 +233,7 @@ final class BestPerformanceController: UIViewController, UITableViewDataSource, 
         ])
 
         emptyLabel.translatesAutoresizingMaskIntoConstraints = false
-        emptyLabel.text = "No local plays yet.\nFinish a beatmap to see your BP list here."
+        emptyLabel.text = L10n.t("暂无本地游玩记录\n完成一局谱面后即可在此查看 BP 排行", "No local plays yet.\nFinish a beatmap to see your BP list here.")
         emptyLabel.numberOfLines = 0
         emptyLabel.textAlignment = .center
         emptyLabel.font = .systemFont(ofSize: 16, weight: .medium)
@@ -245,6 +245,10 @@ final class BestPerformanceController: UIViewController, UITableViewDataSource, 
             emptyLabel.leadingAnchor.constraint(greaterThanOrEqualTo: view.leadingAnchor, constant: 32),
             emptyLabel.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -32)
         ])
+
+        let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
+        longPress.minimumPressDuration = 0.45
+        tableView.addGestureRecognizer(longPress)
 
         reloadData()
         Library.ensureLoaded { [weak self] in
@@ -302,7 +306,7 @@ final class BestPerformanceController: UIViewController, UITableViewDataSource, 
 
         let subLabel = UILabel()
         subLabel.translatesAutoresizingMaskIntoConstraints = false
-        subLabel.text = String(format: "Weighted Acc: %.2f%%   •   Maps: %d   •   Total Plays: %d",
+        subLabel.text = String(format: "\(L10n.t("加权准度", "Weighted Acc")): %.2f%%   •   \(L10n.t("谱面数", "Maps")): %d   •   \(L10n.t("总游玩", "Total Plays")): %d",
                                stats.accuracy * 100, entries.count, stats.plays)
         subLabel.font = .systemFont(ofSize: 13, weight: .medium)
         subLabel.textColor = UIColor(white: 1, alpha: 0.72)
@@ -316,7 +320,7 @@ final class BestPerformanceController: UIViewController, UITableViewDataSource, 
 
         let ppCaption = UILabel()
         ppCaption.translatesAutoresizingMaskIntoConstraints = false
-        ppCaption.text = "Total Weighted PP"
+        ppCaption.text = L10n.t("总加权 PP", "Total Weighted PP")
         ppCaption.font = .systemFont(ofSize: 11, weight: .semibold)
         ppCaption.textColor = UIColor(white: 1, alpha: 0.55)
         ppCaption.textAlignment = .right
@@ -411,6 +415,41 @@ final class BestPerformanceController: UIViewController, UITableViewDataSource, 
         alert.addAction(UIAlertAction(title: "OK", style: .default))
         present(alert, animated: true)
     }
+
+    func tableView(_ tableView: UITableView,
+                   trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath) -> UISwipeActionsConfiguration? {
+        let entry = entries[indexPath.row]
+        let deleteAction = UIContextualAction(style: .destructive, title: L10n.t("移除", "Delete")) { [weak self] _, _, done in
+            self?.confirmDelete(entry)
+            done(true)
+        }
+        return UISwipeActionsConfiguration(actions: [deleteAction])
+    }
+
+    @objc private func handleLongPress(_ gesture: UILongPressGestureRecognizer) {
+        guard gesture.state == .began else { return }
+        let pt = gesture.location(in: tableView)
+        guard let indexPath = tableView.indexPathForRow(at: pt),
+              indexPath.row < entries.count else { return }
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        confirmDelete(entries[indexPath.row])
+    }
+
+    private func confirmDelete(_ entry: Profile.BPEntry) {
+        let r = entry.record
+        let titleText = entry.diffName.isEmpty ? entry.displayTitle : "\(entry.displayTitle) [\(entry.diffName)]"
+        let replayNote = ReplayStore.exists(r.replayFile) ? L10n.t("\n关联的回放文件也将一并删除。", "\nThe linked replay file will also be deleted.") : ""
+        let msg = String(format: "BP #%d  •  %.1f pp  •  %.2f%%  •  %dx%@\n\(L10n.t("此操作无法撤销。", "This action cannot be undone."))",
+                         entry.rank, entry.rawPP, r.accuracy * 100, r.maxCombo, replayNote)
+        let alert = UIAlertController(title: L10n.t("从 BP 榜中移除？", "Remove from BP List?"), message: msg, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: L10n.t("移除", "Remove"), style: .destructive) { [weak self] _ in
+            ScoreStore.delete(r, keepPeak: false)
+            Sounds.shared.play("menuhit")
+            self?.reloadData()
+        })
+        alert.addAction(UIAlertAction(title: L10n.t("取消", "Cancel"), style: .cancel))
+        present(alert, animated: true)
+    }
 }
 
 private final class BPCell: UITableViewCell {
@@ -503,12 +542,12 @@ private final class BPCell: UITableViewCell {
         let mods = r.mods.list.isEmpty ? "NM" : r.mods.list.map(\.acronym).joined(separator: "")
         let missPart = r.misses > 0 ? "\(r.misses)x miss" : "0 miss"
         let fcPart = r.misses > 0 ? String(format: "  •  FC: %.1fpp", entry.fcPP) : ""
-        let replayPart = ReplayStore.exists(r.replayFile) ? "  •  ▶ Replay" : ""
+        let replayPart = ReplayStore.exists(r.replayFile) ? L10n.t("  •  ▶ 回放", "  •  ▶ Replay") : ""
         detailLabel.text = String(format: "%.2f%%  •  %dx  •  %@  •  %.2f★  •  %@%@%@",
                                   r.accuracy * 100, r.maxCombo, missPart, entry.stars, mods, fcPart, replayPart)
 
         ppLabel.text = String(format: "%.1f pp", entry.rawPP)
-        weightLabel.text = String(format: "weighted %.1f pp (%d%%)", entry.weightedPP, Int((entry.weight * 100).rounded()))
+        weightLabel.text = String(format: "\(L10n.t("加权", "weighted")) %.1f pp (%d%%)", entry.weightedPP, Int((entry.weight * 100).rounded()))
     }
 
     private func displayMark(_ mark: String) -> String {

@@ -95,19 +95,59 @@ enum ReplayStore {
     }
 }
 
-/// Local score history, best 30 per beatmap difficulty.
+/// Local score history (best 30 per beatmap difficulty) + persistent per-map peak PP cache.
 enum ScoreStore {
-    private static var file: URL {
+    private static var supportDir: URL {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("scores.json")
+        return dir
+    }
+
+    private static var file: URL {
+        supportDir.appendingPathComponent("scores.json")
+    }
+
+    private static var peakFile: URL {
+        supportDir.appendingPathComponent("bp_peaks.json")
     }
 
     private static var all: [ScoreRecord] = {
         (try? JSONDecoder().decode([ScoreRecord].self, from: Data(contentsOf: file))) ?? []
     }()
 
-    static var count: Int { all.count }
+    /// Stores each beatmap's all-time highest-PP record so deleting score rows/replays never lowers total PP.
+    private static var peaks: [String: ScoreRecord] = {
+        var loaded = (try? JSONDecoder().decode([String: ScoreRecord].self, from: Data(contentsOf: peakFile))) ?? [:]
+        var changed = false
+        for r in all {
+            if isBetterPP(r, than: loaded[r.map]) {
+                loaded[r.map] = r
+                changed = true
+            }
+        }
+        if changed {
+            try? JSONEncoder().encode(loaded).write(to: peakFile)
+        }
+        return loaded
+    }()
+
+    private static func isBetterPP(_ candidate: ScoreRecord, than existing: ScoreRecord?) -> Bool {
+        guard let existing else { return true }
+        let newPP = Profile.performance(candidate)
+        let oldPP = Profile.performance(existing)
+        if abs(newPP - oldPP) > 1e-6 { return newPP > oldPP }
+        return candidate.score > existing.score
+    }
+
+    private static func saveAll() {
+        try? JSONEncoder().encode(all).write(to: file)
+    }
+
+    private static func savePeaks() {
+        try? JSONEncoder().encode(peaks).write(to: peakFile)
+    }
+
+    static var count: Int { max(all.count, peaks.count) }
     static var allRecords: [ScoreRecord] { all }
 
     /// Highest-scoring record of each beatmap difficulty.
@@ -117,25 +157,18 @@ enum ScoreStore {
         return Array(best.values)
     }
 
-    /// Highest-PP record of each beatmap difficulty, sorted strongest first (BP order).
+    /// Highest-PP record of each beatmap difficulty (including preserved peaks), sorted strongest first (BP order).
     static func bestByPPPerMap() -> [ScoreRecord] {
-        var best: [String: (record: ScoreRecord, pp: Double)] = [:]
-        for r in all {
-            let value = Profile.performance(r)
-            if let existing = best[r.map] {
-                if value > existing.pp || (abs(value - existing.pp) < 1e-6 && r.score > existing.record.score) {
-                    best[r.map] = (r, value)
-                }
-            } else {
-                best[r.map] = (r, value)
-            }
+        var best = peaks
+        for r in all where isBetterPP(r, than: best[r.map]) {
+            best[r.map] = r
         }
         return best.values
             .sorted { a, b in
-                if abs(a.pp - b.pp) > 1e-6 { return a.pp > b.pp }
-                return a.record.score > b.record.score
+                let pa = Profile.performance(a), pb = Profile.performance(b)
+                if abs(pa - pb) > 1e-6 { return pa > pb }
+                return a.score > b.score
             }
-            .map(\.record)
     }
 
     static func scores(for map: String) -> [ScoreRecord] {
@@ -156,10 +189,13 @@ enum ScoreStore {
     static func add(_ record: ScoreRecord) -> Bool {
         let best = scores(for: record.map).first?.score ?? 0
         all.append(record)
+        if isBetterPP(record, than: peaks[record.map]) {
+            peaks[record.map] = record
+            savePeaks()
+        }
         let mine = scores(for: record.map)
         if mine.count > 30 {
             var keep = Set(mine.prefix(30).map(\.date))
-            // Never evict the map's highest-PP play even if its raw score was lower.
             if let bestPP = mine.max(by: { Profile.performance($0) < Profile.performance($1) }) {
                 keep.insert(bestPP.date)
             }
@@ -167,13 +203,46 @@ enum ScoreStore {
             for e in evicted { ReplayStore.delete(e.replayFile) }
             all.removeAll { $0.map == record.map && !keep.contains($0.date) }
         }
-        try? JSONEncoder().encode(all).write(to: file)
+        saveAll()
         return record.score > best
+    }
+
+    /// Deletes a local score row and its replay file.
+    /// When `keepPeak` is true (default), the beatmap's historical peak PP record is retained for total PP & BP calculation.
+    static func delete(_ record: ScoreRecord, keepPeak: Bool = true) {
+        if let idx = all.firstIndex(where: {
+            $0.map == record.map &&
+            abs($0.date - record.date) < 0.001 &&
+            $0.score == record.score
+        }) {
+            let removed = all.remove(at: idx)
+            ReplayStore.delete(removed.replayFile)
+            saveAll()
+        } else {
+            ReplayStore.delete(record.replayFile)
+        }
+
+        if !keepPeak {
+            peaks.removeValue(forKey: record.map)
+            for r in all where r.map == record.map && isBetterPP(r, than: peaks[record.map]) {
+                peaks[record.map] = r
+            }
+            savePeaks()
+        }
+        NotificationCenter.default.post(name: .scoresChanged, object: nil)
     }
 
     static func clear() {
         for r in all { ReplayStore.delete(r.replayFile) }
+        for r in peaks.values { ReplayStore.delete(r.replayFile) }
         all = []
+        peaks = [:]
         try? FileManager.default.removeItem(at: file)
+        try? FileManager.default.removeItem(at: peakFile)
+        NotificationCenter.default.post(name: .scoresChanged, object: nil)
     }
+}
+
+extension Notification.Name {
+    static let scoresChanged = Notification.Name("scoresChanged")
 }

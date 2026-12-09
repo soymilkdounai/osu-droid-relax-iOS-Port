@@ -58,6 +58,9 @@ final class MainMenuScene: SKScene {
                 Library.reload { self?.startMusic() }
             }]), withKey: "rescan")
         }
+        langObserver = NotificationCenter.default.addObserver(forName: .languageChanged, object: nil, queue: .main) { [weak self] _ in
+            self?.rebuildLocalizedNodes()
+        }
         if playIntro {
             runIntro()
         } else {
@@ -67,6 +70,7 @@ final class MainMenuScene: SKScene {
     }
 
     private var observer: NSObjectProtocol?
+    private var langObserver: NSObjectProtocol?
 
     private var defaultsObserver: NSObjectProtocol?
     private var lastPreviewSetting = Settings.shared.bool("musicpreview")
@@ -94,6 +98,14 @@ final class MainMenuScene: SKScene {
         if let defaultsObserver { NotificationCenter.default.removeObserver(defaultsObserver) }
         MusicPlayer.shared.stopListening(self)
         if let observer { NotificationCenter.default.removeObserver(observer) }
+        if let langObserver { NotificationCenter.default.removeObserver(langObserver) }
+    }
+
+    private func rebuildLocalizedNodes() {
+        childNode(withName: "profile")?.removeFromParent()
+        childNode(withName: "downloader")?.removeFromParent()
+        addProfilePanel()
+        addDownloadTab()
     }
 
     private func fill(_ sprite: SKSpriteNode) {
@@ -248,8 +260,8 @@ final class MainMenuScene: SKScene {
             panel.addChild(l)
         }
         label(String(Profile.name.prefix(16)), size: 28, y: -26, bold: true)
-        label(String(format: "Performance: %.1fpp", stats.pp), size: 20, y: -58)
-        label(String(format: "Accuracy: %.2f%%", stats.accuracy * 100), size: 20, y: -84)
+        label(String(format: "\(L10n.t("表现分", "Performance")): %.1fpp", stats.pp), size: 20, y: -58)
+        label(String(format: "\(L10n.t("准确率", "Accuracy")): %.2f%%", stats.accuracy * 100), size: 20, y: -84)
 
         let bpTag = SKShapeNode(rectOf: CGSize(width: 58, height: 26), cornerRadius: 6)
         bpTag.fillColor = UIColor(red: 0.20, green: 0.55, blue: 0.90, alpha: 0.45)
@@ -273,7 +285,7 @@ final class MainMenuScene: SKScene {
         tab.strokeColor = UIColor(white: 1, alpha: 0.25)
         tab.position = CGPoint(x: size.width - 31 - Router.shared.safeInset, y: size.height / 2)
         tab.zPosition = 20
-        let label = SKLabelNode(text: "\u{2913}  Download Beatmaps")
+        let label = SKLabelNode(text: "\u{2913}  " + L10n.t("下载谱面", "Download Beatmaps"))
         label.fontName = "HelveticaNeue"
         label.fontSize = 24
         label.verticalAlignmentMode = .center
@@ -338,7 +350,7 @@ final class MainMenuScene: SKScene {
             case (0, false): secondMenu = true; applyTextures()
             case (0, true): Router.shared.showSongSelect()
             case (1, false): Router.shared.showSettings()
-            case (1, true): Router.shared.alert("sorry bro, online multiplayer needs the v4rx.me to approve an ios client (which i dont plan on getting), so probably it wont ever be here")
+            case (1, true): Router.shared.alert(L10n.t("联机模式需要 v4rx.me 服务器授权 iOS 客户端才能开放，当前版本暂不支持。", "sorry bro, online multiplayer needs the v4rx.me to approve an ios client (which i dont plan on getting), so probably it wont ever be here"))
             case (2, false): exitApp()
             default: secondMenu = false; applyTextures()
             }

@@ -41,12 +41,26 @@ final class ResultsScene: SKScene {
         title.setScale(k)
         addChild(title)
 
+        let leftMargin: CGFloat = 24
         let info = SKLabelNode(fontNamed: "HelveticaNeue-Bold")
         info.text = "\(data.map.artistDisplay) - \(data.map.titleDisplay) [\(data.map.version)]"
-        info.fontSize = 26 * k
+        info.fontSize = 25 * k
         info.horizontalAlignmentMode = .left
-        info.position = CGPoint(x: 20, y: size.height - 40 * k)
+        info.position = CGPoint(x: leftMargin, y: size.height - 32 * k)
         addChild(info)
+
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        let playedAt = formatter.string(from: Date(timeIntervalSince1970: data.date ?? Date().timeIntervalSince1970))
+
+        let playerMeta = SKLabelNode(fontNamed: "HelveticaNeue-Medium")
+        playerMeta.text = "Played by \(Profile.name)  •  \(playedAt)"
+        playerMeta.fontSize = 17 * k
+        playerMeta.horizontalAlignmentMode = .left
+        playerMeta.fontColor = UIColor(red: 0.84, green: 0.92, blue: 1.0, alpha: 0.92)
+        playerMeta.position = CGPoint(x: leftMargin, y: size.height - 56 * k)
+        addChild(playerMeta)
 
         let modsText = data.mods.list.isEmpty ? "No Mod" : data.mods.list.map(\.acronym).joined(separator: " ")
         let sub = SKLabelNode(fontNamed: "HelveticaNeue")
@@ -59,18 +73,18 @@ final class ResultsScene: SKScene {
         } else {
             sub.text = data.mods.list.isEmpty ? "Played locally" : "Played with \(modsText)"
         }
-        sub.fontSize = 18 * k
+        sub.fontSize = 16 * k
         sub.horizontalAlignmentMode = .left
-        sub.fontColor = UIColor(white: 1, alpha: 0.7)
-        sub.position = CGPoint(x: 20, y: size.height - 64 * k)
+        sub.fontColor = UIColor(white: 1, alpha: 0.68)
+        sub.position = CGPoint(x: leftMargin, y: size.height - 78 * k)
         addChild(sub)
 
         // Panel on the left
         let panel = Assets.sprite("ranking-panel")
         panel.anchorPoint = CGPoint(x: 0, y: 0.5)
-        let panelScale = min(1, (size.height - 130 * k) / panel.size.height)
+        let panelScale = min(1, (size.height - 145 * k) / panel.size.height)
         panel.setScale(panelScale)
-        panel.position = CGPoint(x: 30, y: size.height / 2 - 10)
+        panel.position = CGPoint(x: 30, y: size.height / 2 - 14 * k)
         panel.alpha = 0
         addChild(panel)
         panel.run(.fadeAlpha(to: 0.9, duration: 0.4))
