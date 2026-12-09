@@ -58,6 +58,7 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
     private var startedOnList = false
     private var startedOnScores = false
     private var longPressIndex: Int?
+    private var longPressRowIndex: Int?
     private var longPressTriggered = false
     private let pressHaptic = UIImpactFeedbackGenerator(style: .medium)
 
@@ -875,7 +876,9 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
         scrollTarget = nil
         longPressTriggered = false
         longPressIndex = nil
+        longPressRowIndex = nil
         removeAction(forKey: "scoreLongPress")
+        removeAction(forKey: "rowLongPress")
 
         startedOnScores = scoreAreaRect.contains(p) && !currentScores.isEmpty
         startedOnList = !startedOnScores && p.x > scoreAreaRect.maxX && p.y < size.height - 70
@@ -893,6 +896,24 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
                     .run { [weak self] in self?.handleScoreLongPress() }
                 ]), withKey: "scoreLongPress")
             }
+        } else if startedOnList {
+            let hit = nodes(at: p).compactMap(\.name)
+            let isButton = hit.contains { !$0.hasPrefix("row") && !$0.hasPrefix("scoreRow_") }
+            if !isButton {
+                let candidates = hit.compactMap { name -> (Int, CGFloat)? in
+                    guard name.hasPrefix("row"), let i = Int(name.dropFirst(3)), let node = rowNodes[i] else { return nil }
+                    return (i, abs(node.position.y - p.y))
+                }
+                if let idx = candidates.min(by: { $0.1 < $1.1 })?.0, idx >= 0, idx < rows.count {
+                    longPressRowIndex = idx
+                    pressHaptic.prepare()
+                    rowNodes[idx]?.run(.scale(to: 0.97, duration: 0.12), withKey: "rowPressScale")
+                    run(.sequence([
+                        .wait(forDuration: 0.45),
+                        .run { [weak self] in self?.handleRowLongPress() }
+                    ]), withKey: "rowLongPress")
+                }
+            }
         }
 
         for name in ["selection-mods", "selection-options", "selection-random"] {
@@ -905,7 +926,7 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let t = touches.first, let start = touchStart else { return }
         let p = t.location(in: self)
-        if hypot(p.x - start.x, p.y - start.y) > 12 {
+        if hypot(p.x - start.x, p.y - start.y) > 28 {
             cancelScoreLongPress()
         }
         if !dragging, (startedOnList || startedOnScores), abs(p.y - start.y) > 14 { dragging = true }
@@ -964,10 +985,120 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
 
     private func cancelScoreLongPress() {
         removeAction(forKey: "scoreLongPress")
+        removeAction(forKey: "rowLongPress")
+        if let rowIdx = longPressRowIndex {
+            rowNodes[rowIdx]?.run(.scale(to: 1.0, duration: 0.1), withKey: "rowPressScale")
+            longPressRowIndex = nil
+        }
         if let idx = longPressIndex {
             highlightScoreCard(at: idx, highlighted: false)
             longPressIndex = nil
         }
+    }
+
+    private func handleRowLongPress() {
+        guard let idx = longPressRowIndex, idx >= 0, idx < rows.count, !dragging else { return }
+        longPressTriggered = true
+        rowNodes[idx]?.run(.scale(to: 1.0, duration: 0.1), withKey: "rowPressScale")
+        longPressRowIndex = nil
+        pressHaptic.impactOccurred()
+        Sounds.shared.play("menuclick")
+        showRowDeleteSheet(for: rows[idx])
+    }
+
+    private func showRowDeleteSheet(for row: Row) {
+        let titleText: String
+        let targetSet: SetInfo
+        let targetDiff: DiffInfo?
+        switch row {
+        case let .set(set):
+            targetSet = set
+            targetDiff = (selectedSet?.folder == set.folder) ? selectedDiff : nil
+            titleText = set.displayTitle()
+        case let .diff(set, diff):
+            targetSet = set
+            targetDiff = diff
+            titleText = "\(set.displayTitle()) [\(diff.version)]"
+        }
+
+        let sheet = UIAlertController(title: titleText, message: nil, preferredStyle: .actionSheet)
+
+        if let diff = targetDiff {
+            sheet.addAction(UIAlertAction(
+                title: L10n.t("只删除谱面 [\(diff.version)]", "Delete Difficulty Only [\(diff.version)]"),
+                style: .destructive
+            ) { [weak self] _ in
+                self?.confirmDeleteDifficulty(diff, in: targetSet)
+            })
+        }
+
+        sheet.addAction(UIAlertAction(
+            title: L10n.t("删除歌曲", "Delete Song"),
+            style: .destructive
+        ) { [weak self] _ in
+            self?.confirmDeleteSong(targetSet)
+        })
+
+        sheet.addAction(UIAlertAction(title: L10n.t("取消", "Cancel"), style: .cancel))
+        sheet.popoverPresentationController?.sourceView = host?.view
+        sheet.popoverPresentationController?.sourceRect = CGRect(
+            x: (host?.view.bounds.width ?? 600) * 0.7,
+            y: (host?.view.bounds.height ?? 400) * 0.5,
+            width: 1, height: 1
+        )
+        host?.present(sheet, animated: true)
+    }
+
+    private func confirmDeleteSong(_ set: SetInfo) {
+        let confirm = UIAlertController(
+            title: L10n.t("删除歌曲「\(set.displayTitle())」？", "Delete Song \(set.displayTitle())?"),
+            message: L10n.t("此操作将从设备中移除整首歌曲及其所有难度谱面。", "This removes the entire song and all its difficulties from your device."),
+            preferredStyle: .alert
+        )
+        confirm.addAction(UIAlertAction(title: L10n.t("删除歌曲", "Delete Song"), style: .destructive) { [weak self] _ in
+            if MusicPlayer.shared.set?.folder == set.folder { MusicPlayer.shared.stop() }
+            Library.delete(set)
+            if self?.selectedSet?.folder == set.folder {
+                self?.selectedSet = nil
+                self?.selectedDiff = nil
+            }
+            self?.loaded()
+        })
+        confirm.addAction(UIAlertAction(title: L10n.t("取消", "Cancel"), style: .cancel))
+        host?.present(confirm, animated: true)
+    }
+
+    private func confirmDeleteDifficulty(_ diff: DiffInfo, in set: SetInfo) {
+        let isLast = set.diffs.count <= 1
+        let msg = isLast
+            ? L10n.t("这是该歌曲的最后一个难度，删除后将同时移除整首歌曲。", "This is the last difficulty in this song. Deleting it will remove the entire song.")
+            : L10n.t("仅删除难度「\(diff.version)」，保留歌曲与其它难度。", "Only removes difficulty [\(diff.version)] and keeps the song and other difficulties.")
+        let confirm = UIAlertController(
+            title: L10n.t("只删除谱面「\(diff.version)」？", "Delete Difficulty [\(diff.version)]?"),
+            message: msg,
+            preferredStyle: .alert
+        )
+        confirm.addAction(UIAlertAction(title: L10n.t("删除", "Delete"), style: .destructive) { [weak self] _ in
+            if isLast {
+                if MusicPlayer.shared.set?.folder == set.folder { MusicPlayer.shared.stop() }
+                Library.delete(set)
+                if self?.selectedSet?.folder == set.folder {
+                    self?.selectedSet = nil
+                    self?.selectedDiff = nil
+                }
+                self?.loaded()
+            } else {
+                try? FileManager.default.removeItem(at: set.fileURL(diff))
+                if self?.selectedDiff?.file == diff.file {
+                    self?.selectedDiff = nil
+                }
+                Library.reload { [weak self] in
+                    self?.loaded()
+                }
+            }
+        })
+        confirm.addAction(UIAlertAction(title: L10n.t("取消", "Cancel"), style: .cancel))
+        host?.present(confirm, animated: true)
     }
 
     private func handleScoreLongPress() {
