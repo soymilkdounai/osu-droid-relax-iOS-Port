@@ -210,7 +210,7 @@ final class MainMenuScene: SKScene {
 
     private func addCredit() {
         let credit = SKLabelNode(fontNamed: "HelveticaNeue")
-        credit.text = "osudroid!relax iOS port v1.0.1 by @soymilksekai on Tiktok, original apk by PayToUse on GitHub"
+        credit.text = "osudroid!relax iOS port v1.0.6 by @soymilksekai on Tiktok & @meisukes on x, original apk by PayToUse on GitHub"
         credit.fontSize = 16
         credit.fontColor = UIColor(white: 1, alpha: 0.7)
         credit.horizontalAlignmentMode = .left
