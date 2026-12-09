@@ -1,5 +1,16 @@
 import UIKit
 
+extension Notification.Name {
+    static let languageChanged = Notification.Name("languageChanged")
+}
+
+/// Lightweight Chinese / English helper backed by `Settings.shared.isChinese`.
+enum L10n {
+    static func t(_ zh: String, _ en: String) -> String {
+        Settings.shared.isChinese ? zh : en
+    }
+}
+
 /// Typed access to the user's settings (UserDefaults). Keys follow the Android app where one exists.
 final class Settings {
     static let shared = Settings()
@@ -16,7 +27,8 @@ final class Settings {
         "palmRejection": false, "vibrationCircle": false, "vibrationSlider": false, "vibrationSpinner": false,
         "seekBarVibrateIntensity": 127, "forceromanized": false,
         "skinPath": "", "beatmapSkin": false, "skinScaling": "aspect",
-        "sortKey": "title", "mirror": "osu.direct", "favoritesOnly": false
+        "sortKey": "title", "mirror": "osu.direct", "favoritesOnly": false,
+        "language": (Locale.preferredLanguages.first?.hasPrefix("zh") == true) ? "zh" : "en"
     ]
 
     init() { store.register(defaults: Settings.defaults) }
@@ -40,13 +52,25 @@ final class Settings {
     }
 
     func resetAll() {
-        for key in Settings.defaults.keys { store.removeObject(forKey: key) }
+        let lang = string("language")
+        for key in Settings.defaults.keys where key != "language" {
+            store.removeObject(forKey: key)
+        }
+        if !lang.isEmpty { store.set(lang, forKey: "language") }
     }
 
     // Frequently used shortcuts
     var musicVolume: Float { Float(int("bgmvolume")) / 100 }
     var soundVolume: Float { Float(int("soundvolume")) / 100 }
     var romanized: Bool { bool("forceromanized") }
+    var isChinese: Bool { string("language") == "zh" }
+
+    func setChinese(_ zh: Bool) {
+        let next = zh ? "zh" : "en"
+        guard string("language") != next else { return }
+        store.set(next, forKey: "language")
+        NotificationCenter.default.post(name: .languageChanged, object: nil)
+    }
 }
 
 /// Snapshot of the gameplay settings, read once when a song starts.

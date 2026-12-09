@@ -104,13 +104,13 @@ private func starColor(_ stars: Double) -> UIColor {
 
 private func statusStyle(_ ranked: Int) -> (String, UIColor) {
     switch ranked {
-    case 1: return ("Ranked", UIColor(hex: 0x80ff80))
-    case 2: return ("Approved", UIColor(hex: 0x80ff80))
-    case 3: return ("Qualified", UIColor(hex: 0x8ceeff))
-    case 4: return ("Loved", UIColor(hex: 0xff80b3))
-    case -1: return ("WIP", UIColor(hex: 0xffd480))
-    case -2: return ("Graveyard", UIColor(hex: 0xaaaaaa))
-    default: return ("Pending", UIColor(hex: 0xffd480))
+    case 1: return (L10n.t("上架", "Ranked"), UIColor(hex: 0x80ff80))
+    case 2: return (L10n.t("过审", "Approved"), UIColor(hex: 0x80ff80))
+    case 3: return (L10n.t("合格", "Qualified"), UIColor(hex: 0x8ceeff))
+    case 4: return (L10n.t("喜爱", "Loved"), UIColor(hex: 0xff80b3))
+    case -1: return (L10n.t("制作中", "WIP"), UIColor(hex: 0xffd480))
+    case -2: return (L10n.t("坟场", "Graveyard"), UIColor(hex: 0xaaaaaa))
+    default: return (L10n.t("待定", "Pending"), UIColor(hex: 0xffd480))
     }
 }
 
@@ -131,7 +131,7 @@ final class BeatmapDownloaderController: UIViewController, UICollectionViewDataS
 
     private var sets: [BeatmapSet] = []
     private var query = ""
-    private var sort = ("Ranked date", "ranked_date")
+    private var sort = (L10n.t("上架日期", "Ranked date"), "ranked_date")
     private var descending = true
     private var status: Int?
     private var loading = false
@@ -183,11 +183,11 @@ final class BeatmapDownloaderController: UIViewController, UICollectionViewDataS
             [weak self] _ in self?.close()
         })
         back.tintColor = .white
-        searchBar.placeholder = "Search for..."
+        searchBar.placeholder = L10n.t("搜索谱面（曲名 / 艺术家 / 谱师）...", "Search for...")
         searchBar.searchBarStyle = .minimal
         searchBar.delegate = self
         searchBar.searchTextField.enablesReturnKeyAutomatically = false
-        filtersButton.setTitle(" Filters", for: .normal)
+        filtersButton.setTitle(L10n.t(" 筛选", " Filters"), for: .normal)
         filtersButton.setImage(UIImage(systemName: "slider.horizontal.3"), for: .normal)
         filtersButton.tintColor = .white
         filtersButton.showsMenuAsPrimaryAction = true
@@ -235,27 +235,35 @@ final class BeatmapDownloaderController: UIViewController, UICollectionViewDataS
     }
 
     private func updateFilterMenu() {
-        let sorts = [("Title", "title"), ("Artist", "artist"), ("BPM", "beatmaps.bpm"),
-                     ("Difficulty rating", "beatmaps.difficulty_rating"), ("Hit length", "beatmaps.hit_length"),
-                     ("Pass count", "beatmaps.passcount"), ("Play count", "beatmaps.playcount"),
-                     ("Total length", "beatmaps.total_length"), ("Favourite count", "favourite_count"),
-                     ("Last updated", "last_updated"), ("Ranked date", "ranked_date"),
-                     ("Submitted date", "submitted_date")]
-        let sortMenu = UIMenu(title: "Sort: \(sort.0)", children: sorts.map { option in
+        let sorts = [
+            (L10n.t("标题", "Title"), "title"),
+            (L10n.t("艺术家", "Artist"), "artist"),
+            ("BPM", "beatmaps.bpm"),
+            (L10n.t("难度星级", "Difficulty rating"), "beatmaps.difficulty_rating"),
+            (L10n.t("有效时长", "Hit length"), "beatmaps.hit_length"),
+            (L10n.t("通过次数", "Pass count"), "beatmaps.passcount"),
+            (L10n.t("游玩次数", "Play count"), "beatmaps.playcount"),
+            (L10n.t("总时长", "Total length"), "beatmaps.total_length"),
+            (L10n.t("收藏数", "Favourite count"), "favourite_count"),
+            (L10n.t("最近更新", "Last updated"), "last_updated"),
+            (L10n.t("上架日期", "Ranked date"), "ranked_date"),
+            (L10n.t("上传日期", "Submitted date"), "submitted_date")
+        ]
+        let sortMenu = UIMenu(title: "\(L10n.t("排序", "Sort")): \(sort.0)", children: sorts.map { option in
             UIAction(title: option.0, state: option.1 == sort.1 ? .on : .off) { [weak self] _ in
                 self?.sort = option
                 self?.filtersChanged()
             }
         })
-        let orderMenu = UIMenu(title: "Order", children: [("Descending", true), ("Ascending", false)].map { option in
+        let orderMenu = UIMenu(title: L10n.t("顺序", "Order"), children: [(L10n.t("降序", "Descending"), true), (L10n.t("升序", "Ascending"), false)].map { option in
             UIAction(title: option.0, state: option.1 == descending ? .on : .off) { [weak self] _ in
                 self?.descending = option.1
                 self?.filtersChanged()
             }
         })
         let statuses: [Int?] = [nil, 1, 2, 3, 4, 0, -1, -2]
-        let statusMenu = UIMenu(title: "Status", children: statuses.map { value in
-            UIAction(title: value.map { statusStyle($0).0 } ?? "All",
+        let statusMenu = UIMenu(title: L10n.t("状态", "Status"), children: statuses.map { value in
+            UIAction(title: value.map { statusStyle($0).0 } ?? L10n.t("全部", "All"),
                      state: value == status ? .on : .off) { [weak self] _ in
                 self?.status = value
                 self?.filtersChanged()
@@ -329,11 +337,11 @@ final class BeatmapDownloaderController: UIViewController, UICollectionViewDataS
                 self.reachedEnd = page.count < Self.pageSize / 2
                 let known = Set(self.sets.map(\.id))
                 self.sets += page.filter { !known.contains($0.id) }
-                self.finishLoading(self.sets.isEmpty ? "No beatmaps found." : nil)
+                self.finishLoading(self.sets.isEmpty ? L10n.t("未找到相关谱面。", "No beatmaps found.") : nil)
                 self.collection.reloadData()
             } catch {
                 guard let self, requested == self.generation else { return }
-                self.finishLoading(self.sets.isEmpty ? "Search failed: \(error.localizedDescription)\nPress search to retry, or switch mirror." : nil)
+                self.finishLoading(self.sets.isEmpty ? L10n.t("搜索失败：\(error.localizedDescription)\n请点击搜索重试。", "Search failed: \(error.localizedDescription)\nPress search to retry, or switch mirror.") : nil)
             }
         }
     }
@@ -430,7 +438,7 @@ final class BeatmapDownloaderController: UIViewController, UICollectionViewDataS
             guard let self else { return }
             self.downloading.remove(set.id)
             if let failure {
-                self.alert("Download failed", failure)
+                self.alert(L10n.t("下载失败", "Download failed"), failure)
             } else {
                 self.downloaded.insert(set.id)
             }
@@ -441,15 +449,15 @@ final class BeatmapDownloaderController: UIViewController, UICollectionViewDataS
     private func showDetails(_ d: BeatmapSet.Difficulty) {
         func text(_ v: Double?) -> String { v.map { String(format: "%g", $0) } ?? "-" }
         let length = d.hitLength.map { String(format: "%d:%02d", $0 / 60, $0 % 60) } ?? "-"
-        alert(d.version, String(format: "Star rating: %.2f\n", d.difficultyRating)
+        alert(d.version, String(format: "\(L10n.t("星级", "Star rating")): %.2f\n", d.difficultyRating)
             + "AR: \(text(d.ar))  OD: \(text(d.accuracy))  CS: \(text(d.cs))  HP: \(text(d.drain))\n"
-            + "BPM: \(text(d.bpm))  Length: \(length)")
+            + "BPM: \(text(d.bpm))  \(L10n.t("时长", "Length")): \(length)")
     }
 
     private func alert(_ title: String, _ text: String) {
         guard presentedViewController == nil else { return }
         let alert = UIAlertController(title: title, message: text, preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "OK", style: .default))
+        alert.addAction(UIAlertAction(title: L10n.t("确定", "OK"), style: .default))
         present(alert, animated: true)
     }
 }
@@ -550,9 +558,9 @@ final class BeatmapSetCell: UICollectionViewCell {
         badge.textColor = statusColor
         title.text = set.title
         artist.text = set.artist
-        mapper.text = "Mapped by \(set.creator)"
+        mapper.text = "\(L10n.t("谱师", "Mapped by")): \(set.creator)"
         playButton.configuration?.image = UIImage(systemName: playing ? "pause" : "play")
-        downloadButton.configuration?.title = downloading ? "Downloading..." : downloaded ? "Downloaded" : "Download"
+        downloadButton.configuration?.title = downloading ? L10n.t("下载中...", "Downloading...") : downloaded ? L10n.t("已下载", "Downloaded") : L10n.t("下载", "Download")
         downloadButton.configuration?.showsActivityIndicator = downloading
         downloadButton.isEnabled = !downloading
 

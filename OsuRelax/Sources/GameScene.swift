@@ -17,6 +17,7 @@ struct ResultData {
     var pp: Double? = nil
     var fcPP: Double? = nil
     var bpRank: Int? = nil
+    var date: Double? = nil
     var replayFile: String? = nil
     var isReplay = false
     var isHistorical = false
@@ -306,7 +307,7 @@ final class GameScene: SKScene {
         }
         buildHUD()
 
-        loadingLabel.text = "Loading..."
+        loadingLabel.text = L10n.t("加载中...", "Loading...")
         loadingLabel.fontSize = 36
         loadingLabel.position = CGPoint(x: size.width / 2, y: size.height / 2)
         loadingLabel.zPosition = 900
@@ -323,7 +324,7 @@ final class GameScene: SKScene {
     private func begin(audioURL: URL?) {
         guard state == .loading else { return }
         guard let audioURL, let p = try? AVAudioPlayer(contentsOf: audioURL) else {
-            loadingLabel.text = "This song's audio could not be played.\nTap to go back."
+            loadingLabel.text = L10n.t("无法播放此歌曲音频。\n点击屏幕返回。", "This song's audio could not be played.\nTap to go back.")
             loadingLabel.numberOfLines = 0
             loadingLabel.preferredMaxLayoutWidth = size.width * 0.8
             state = .finished
@@ -1532,15 +1533,16 @@ final class GameScene: SKScene {
                                          accuracy: score.accuracy, mods: mods)
         let key = "\(map.folder.lastPathComponent)/\(map.url.lastPathComponent)"
         let isFC = score.misses == 0 && sliderBreaks == 0
+        let timestamp = replay?.date ?? Date().timeIntervalSince1970
         var data = ResultData(map: map, mods: mods, score: score.total, accuracy: score.accuracy,
                               maxCombo: score.maxCombo, n300: score.n300, n100: score.n100, n50: score.n50,
                               misses: score.misses, mark: score.mark(hiddenLike: hiddenLike),
                               fullCombo: isFC, failed: false,
                               stars: resolvedStars, pp: actualPP, fcPP: fcPP,
+                              date: timestamp,
                               replayFile: replayFile, isReplay: isReplay,
                               returnToMenu: returnToMenuAfterReplay)
         if !isReplay, !mods.has(.auto) {
-            let timestamp = Date().timeIntervalSince1970
             let savedReplay = ReplayStore.save(ReplayData(
                 mapKey: key, mods: mods, date: timestamp,
                 frames: recordedFrames, taps: recordedTaps
