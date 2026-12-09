@@ -405,7 +405,8 @@ enum AkatsukiPP {
         misses: Int,
         maxCombo: Int?
     ) -> Result {
-        let suppliedHits = (n300 ?? 0) + (n100 ?? 0) + (n50 ?? 0) + max(0, misses)
+        let hasHitCounts = (n300 != nil || n100 != nil || n50 != nil)
+        let suppliedHits = hasHitCounts ? ((n300 ?? 0) + (n100 ?? 0) + (n50 ?? 0) + max(0, misses)) : 0
         let totalHitsInt = max(1, suppliedHits > 0 ? suppliedHits : max(1, attrs.totalObjects))
         let totalHits = Double(totalHitsInt)
         let acc = max(0.0, min(1.0, accuracy))
@@ -494,9 +495,9 @@ enum AkatsukiPP {
         }
 
         // --- Accuracy value ---
-        let nCircles = attrs.nCircles
+        let nCircles = min(attrs.nCircles, totalHitsInt)
         let betterAcc: Double
-        if nCircles > 0 {
+        if hasHitCounts && attrs.nCircles > 0 && attrs.nCircles <= totalHitsInt && totalHitsInt <= attrs.totalObjects {
             let num = Double((count300 - (totalHitsInt - nCircles)) * 6 + count100 * 2 + count50)
             betterAcc = max(0.0, min(1.0, num / Double(nCircles * 6)))
         } else {
