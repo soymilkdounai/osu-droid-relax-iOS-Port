@@ -433,14 +433,19 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
         let rate = mods.rate
         let length = Int(d.length / rate / 1000)
         let combo = d.circles + d.sliders + d.spinners
-        let ssPP = Profile.ssPerformance(stars: d.shown, mods: mods)
+        let mapKey = "\(set.folder)/\(d.file)"
+        let akAttrs = AkatsukiPP.attributes(forMapKey: mapKey, mods: mods)
+        let ssPP = Profile.ssPerformance(forMapKey: mapKey, mods: mods, fallbackStars: d.shown)
+        let shownStars = akAttrs?.stars ?? d.shown
+        let shownAR = akAttrs?.ar ?? AkatsukiPP.effectiveAR(baseAR: Double(preview.ar), rate: rate)
+        let shownOD = akAttrs?.od ?? AkatsukiPP.effectiveOD(baseOD: Double(preview.od), rate: rate)
         infoLabels[0].text = "\(set.displayArtist()) - \(set.displayTitle()) [\(d.version)]"
         infoLabels[1].text = "\(L10n.t("谱师", "Beatmap by")): \(set.creator)"
         infoLabels[2].text = String(format: "\(L10n.t("时长", "Length")): %02d:%02d  BPM: %.0f  \(L10n.t("物件数", "Objects")): %d  SS: %.0fpp",
                                     length / 60, length % 60, d.bpm * rate, combo, ssPP)
         infoLabels[3].text = "\(L10n.t("圆圈", "Circles")): \(d.circles)  \(L10n.t("滑条", "Sliders")): \(d.sliders)  \(L10n.t("转盘", "Spinners")): \(d.spinners)"
         infoLabels[4].text = String(format: "AR: %.1f  OD: %.1f  CS: %.1f  HP: %.1f  \(L10n.t("星级", "Stars")): %@%.2f",
-                                    preview.ar, preview.od, preview.cs, preview.hp, d.estimated ? "~" : "", d.shown)
+                                    shownAR, shownOD, preview.cs, preview.hp, akAttrs == nil && d.estimated ? "~" : "", shownStars)
         updateScores()
     }
 

@@ -1572,14 +1572,18 @@ final class GameScene: SKScene {
         player?.stop()
         Sounds.shared.stopLoop()
         let hiddenLike = mods.has(.hidden)
-        let resolvedStars = Library.sets.first { $0.folder == map.folder.lastPathComponent }?
-            .diffs.first { $0.file == map.url.lastPathComponent }?.stars
-            ?? droidStarRating(for: map)
-        let starVal = resolvedStars ?? 3
-        let actualPP = Profile.performance(stars: starVal, accuracy: score.accuracy, misses: score.misses, mods: mods)
-        let fcPP = Profile.fcPerformance(stars: starVal, n300: score.n300, n100: score.n100,
-                                         n50: score.n50, misses: score.misses,
-                                         accuracy: score.accuracy, mods: mods)
+        let akatsuki = Profile.performance(
+            map: map, mods: mods,
+            n300: score.n300, n100: score.n100, n50: score.n50,
+            misses: score.misses, maxCombo: score.maxCombo, accuracy: score.accuracy
+        )
+        let resolvedStars: Double? = akatsuki.stars
+        let actualPP = akatsuki.pp
+        let fcPP = Profile.fcPerformance(
+            map: map, mods: mods,
+            n300: score.n300, n100: score.n100, n50: score.n50,
+            misses: score.misses, accuracy: score.accuracy
+        )
         let key = "\(map.folder.lastPathComponent)/\(map.url.lastPathComponent)"
         let isFC = score.misses == 0 && sliderBreaks == 0
         let timestamp = replay?.date ?? Date().timeIntervalSince1970
