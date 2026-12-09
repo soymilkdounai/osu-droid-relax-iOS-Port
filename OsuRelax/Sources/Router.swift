@@ -67,7 +67,7 @@ final class Router {
         }
         do {
             let map = try Beatmap.load(set.fileURL(diff))
-            let stars = record.stars ?? diff.stars ?? droidStarRating(for: map) ?? 3
+            let stars = record.stars ?? (diff.stars > 0 ? diff.stars : (droidStarRating(for: map) ?? 3))
             let actualPP = Profile.performance(stars: stars, accuracy: record.accuracy,
                                                misses: record.misses, mods: record.mods)
             let fcPP = Profile.fcPerformance(stars: stars, n300: record.n300, n100: record.n100,

@@ -432,7 +432,7 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
         let rate = mods.rate
         let length = Int(d.length / rate / 1000)
         let combo = d.circles + d.sliders + d.spinners
-        let ssPP = Profile.ssPerformance(stars: d.stars ?? d.shown, mods: mods)
+        let ssPP = Profile.ssPerformance(stars: d.shown, mods: mods)
         infoLabels[0].text = "\(set.displayArtist()) - \(set.displayTitle()) [\(d.version)]"
         infoLabels[1].text = "\(L10n.t("谱师", "Beatmap by")): \(set.creator)"
         infoLabels[2].text = String(format: "\(L10n.t("时长", "Length")): %02d:%02d  BPM: %.0f  \(L10n.t("物件数", "Objects")): %d  SS: %.0fpp",
