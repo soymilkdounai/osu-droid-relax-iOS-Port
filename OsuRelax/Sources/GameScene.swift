@@ -136,6 +136,11 @@ final class GameScene: SKScene {
     private var particleSpecs: [Int: (SKTexture, CGSize)] = [:]
     private var lightingSpec: (SKTexture, CGSize)?
     private var followPointSpec: (SKTexture, CGSize)?
+    private var judgementSpecs: [String: (SKTexture, CGSize)] = [:]
+    private var judgementPool: [SKSpriteNode] = []
+    private var judgementCursor = 0
+    private var particlePool: [SKSpriteNode] = []
+    private var particleCursor = 0
 
     // Cached actions
     private lazy var trailFadeAction: SKAction = .sequence([.fadeOut(withDuration: 0.25), .hide()])
@@ -145,14 +150,14 @@ final class GameScene: SKScene {
         .scale(to: objectScale * 0.85, duration: 0.12),
         .wait(forDuration: 0.35),
         .fadeOut(withDuration: 0.25),
-        .removeFromParent()
+        .hide()
     ])
     private lazy var hitMissAction: SKAction = .sequence([
         .group([.scale(to: objectScale * 0.9, duration: 0.15), .moveBy(x: 0, y: -radius * 0.4, duration: 0.6)]),
         .fadeOut(withDuration: 0.2),
-        .removeFromParent()
+        .hide()
     ])
-    private lazy var particleFadeAction: SKAction = .sequence([.fadeOut(withDuration: 0.4), .removeFromParent()])
+    private lazy var particleFadeAction: SKAction = .sequence([.fadeOut(withDuration: 0.4), .hide()])
 
     // HUD
     private let hud = SKNode()
@@ -347,6 +352,29 @@ final class GameScene: SKScene {
             if Assets.hasCustom(name) {
                 particleSpecs[result] = (Assets.texture(name), Assets.nativeSize(name))
             }
+        }
+
+        for jName in ["hit300", "hit300g", "hit300k", "hit100", "hit100k", "hit50", "hit0"] where Assets.exists(jName) {
+            judgementSpecs[jName] = Assets.textureAndSize(jName)
+        }
+        let defaultJSpec = judgementSpecs["hit300"] ?? Assets.textureAndSize("hit300")
+        judgementPool.reserveCapacity(32)
+        for _ in 0..<32 {
+            let sprite = SKSpriteNode(texture: defaultJSpec.0, size: defaultJSpec.1)
+            sprite.zPosition = 300
+            sprite.isHidden = true
+            addChild(sprite)
+            judgementPool.append(sprite)
+        }
+
+        let defaultPSpec = particleSpecs[300] ?? particleSpecs[100] ?? particleSpecs[50] ?? Assets.textureAndSize("particle300")
+        particlePool.reserveCapacity(90)
+        for _ in 0..<90 {
+            let dot = SKSpriteNode(texture: defaultPSpec.0, size: defaultPSpec.1)
+            dot.zPosition = 280
+            dot.isHidden = true
+            addChild(dot)
+            particlePool.append(dot)
         }
 
         // Pre-allocate cursor trail ring buffer so 120Hz cursor movement allocates zero nodes.
@@ -1303,8 +1331,8 @@ final class GameScene: SKScene {
             dot.isHidden = false
             let angle = CGFloat(i) / 6 * .pi * 2 + CGFloat.random(in: 0...0.5)
             let distance = radius * CGFloat.random(in: 0.7...1.3)
-            dot.run(.group([.moveBy(x: cos(angle) * distance, y: sin(angle) * distance, duration: 0.4),
-                            particleFadeAction]))
+            let move = SKAction.moveBy(x: cos(angle) * distance, y: sin(angle) * distance, duration: 0.4)
+            dot.run(SKAction.group([move, particleFadeAction]))
         }
     }
 
