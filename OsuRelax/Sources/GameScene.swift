@@ -200,6 +200,8 @@ final class GameScene: SKScene {
     private var videoStarted = false
     private var videoEnded = false
     private var videoReady = false
+    private var videoSeeking = false
+    private var currentBgAlpha: CGFloat = 0.5
     private var lastVideoSyncHost: CFTimeInterval = 0
     private var haptics: UIImpactFeedbackGenerator?
 
@@ -265,6 +267,7 @@ final class GameScene: SKScene {
         followSpacing = 18 * fieldScale
 
         cachedDim = cfg.dim
+        currentBgAlpha = 1 - cachedDim
         cachedShowCursor = cfg.showCursor
         cachedCursorScale = cfg.cursorScale
         cachedCursorTrail = Settings.shared.bool("cursortrail") && Assets.hasCustom("cursortrail")
@@ -296,7 +299,8 @@ final class GameScene: SKScene {
             let s = cfg.keepAspect ? min(sx, sy) : max(sx, sy)
             bg.size = CGSize(width: image.size.width * s, height: image.size.height * s)
             bg.position = CGPoint(x: size.width / 2, y: size.height / 2)
-            bg.alpha = 1 - cachedDim
+            currentBgAlpha = 1 - cachedDim
+            bg.alpha = currentBgAlpha
             bg.zPosition = -100
             addChild(bg)
             backgroundNode = bg
@@ -509,8 +513,9 @@ final class GameScene: SKScene {
         return fallbackMatch
     }
 
-    /// Many osu! beatmaps name H.264 MP4 videos with an ".avi" extension; iOS AVPlayer requires
-    /// an ".mp4" extension to open ISO-BMFF ("ftyp") containers, so create a zero-copy symlink.
+    /// Many osu! beatmaps name H.264 MP4 videos with an ".avi" extension.
+    /// iOS AVURLAsset resolves symlinks back to ".avi" and refuses to open them, so use a
+    /// zero-copy APFS hard link with an ".mp4" extension (falling back to a temp copy).
     private func playableVideoURL(from sourceURL: URL) -> (url: URL, tempURL: URL?) {
         let ext = sourceURL.pathExtension.lowercased()
         if ["mp4", "m4v", "mov"].contains(ext) {
@@ -526,12 +531,13 @@ final class GameScene: SKScene {
            bytes[4] == 0x66, bytes[5] == 0x74, bytes[6] == 0x79, bytes[7] == 0x70 {
             let tmp = FileManager.default.temporaryDirectory
                 .appendingPathComponent("osurelax_vid_\(UUID().uuidString).mp4")
+            try? FileManager.default.removeItem(at: tmp)
             do {
-                try FileManager.default.createSymbolicLink(at: tmp, withDestinationURL: sourceURL)
+                try FileManager.default.linkItem(at: sourceURL, to: tmp)
                 return (tmp, tmp)
             } catch {
                 do {
-                    try FileManager.default.linkItem(at: sourceURL, to: tmp)
+                    try FileManager.default.copyItem(at: sourceURL, to: tmp)
                     return (tmp, tmp)
                 } catch {
                     return (sourceURL, nil)
@@ -548,7 +554,7 @@ final class GameScene: SKScene {
               let sourceURL = resolveVideoURL(named: videoName, in: map.folder) else { return }
 
         let resolved = playableVideoURL(from: sourceURL)
-        let asset = AVURLAsset(url: resolved.url)
+        let asset = AVURLAsset(url: resolved.url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
 
         let playable: Bool
         let durSec: Double
@@ -604,8 +610,7 @@ final class GameScene: SKScene {
         node.size = CGSize(width: naturalSize.width * s, height: naturalSize.height * s)
         node.position = CGPoint(x: size.width / 2, y: size.height / 2)
         node.zPosition = -95
-        node.alpha = 1 - cachedDim
-        node.isHidden = true
+        node.alpha = 0
         addChild(node)
 
         videoTempURL = resolved.tempURL
@@ -620,18 +625,22 @@ final class GameScene: SKScene {
         let targetSec = (now - map.videoOffset) / 1000.0
         if targetSec < 0 {
             if videoStarted {
+                vn.pause()
                 vp.pause()
                 videoStarted = false
+                videoSeeking = false
             }
-            if !vn.isHidden { vn.isHidden = true }
+            if vn.alpha > 0 { vn.alpha = 0 }
             return
         }
         if targetSec >= videoDuration - 0.05 {
             if !videoEnded {
                 videoEnded = true
                 videoStarted = false
+                videoSeeking = false
+                vn.pause()
                 vp.pause()
-                vn.isHidden = true
+                vn.alpha = 0
             }
             return
         }
@@ -639,30 +648,51 @@ final class GameScene: SKScene {
         let desiredRate = Float(mods.rate)
         let host = CACurrentMediaTime()
         if !videoStarted || forceSeek {
+            videoStarted = true
+            videoSeeking = true
+            lastVideoSyncHost = host
             let target = CMTimeMakeWithSeconds(targetSec, preferredTimescale: 600)
             let tol = CMTimeMakeWithSeconds(0.05, preferredTimescale: 600)
-            vp.seek(to: target, toleranceBefore: tol, toleranceAfter: tol)
-            vp.rate = desiredRate
-            if vn.isHidden { vn.isHidden = false }
-            videoStarted = true
-            lastVideoSyncHost = host
+            vp.seek(to: target, toleranceBefore: tol, toleranceAfter: tol) { [weak self] _ in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.videoSeeking = false
+                    guard self.state == .playing, self.videoStarted, !self.videoEnded else { return }
+                    self.videoNode?.play()
+                    self.videoPlayer?.playImmediately(atRate: Float(self.mods.rate))
+                    self.videoNode?.alpha = self.currentBgAlpha
+                }
+            }
             return
         }
-        if host - lastVideoSyncHost >= 0.5 {
-            lastVideoSyncHost = host
-            let currentSec = CMTimeGetSeconds(vp.currentTime())
-            if currentSec.isFinite, abs(currentSec - targetSec) > 0.25 {
-                let target = CMTimeMakeWithSeconds(targetSec, preferredTimescale: 600)
-                let tol = CMTimeMakeWithSeconds(0.08, preferredTimescale: 600)
-                vp.seek(to: target, toleranceBefore: tol, toleranceAfter: tol)
+        if !videoSeeking {
+            if abs(vn.alpha - currentBgAlpha) > 0.005 {
+                vn.alpha = currentBgAlpha
             }
-            if abs(vp.rate - desiredRate) > 0.01 {
-                vp.rate = desiredRate
+            if host - lastVideoSyncHost >= 0.5 {
+                lastVideoSyncHost = host
+                let currentSec = CMTimeGetSeconds(vp.currentTime())
+                if currentSec.isFinite, abs(currentSec - targetSec) > 0.25 {
+                    videoSeeking = true
+                    let target = CMTimeMakeWithSeconds(targetSec, preferredTimescale: 600)
+                    let tol = CMTimeMakeWithSeconds(0.08, preferredTimescale: 600)
+                    vp.seek(to: target, toleranceBefore: tol, toleranceAfter: tol) { [weak self] _ in
+                        DispatchQueue.main.async {
+                            guard let self else { return }
+                            self.videoSeeking = false
+                            guard self.state == .playing, self.videoStarted, !self.videoEnded else { return }
+                            self.videoPlayer?.playImmediately(atRate: Float(self.mods.rate))
+                        }
+                    }
+                } else if abs(vp.rate - desiredRate) > 0.01 {
+                    vp.playImmediately(atRate: desiredRate)
+                }
             }
         }
     }
 
     private func cleanupBackgroundVideo() {
+        videoNode?.pause()
         videoPlayer?.pause()
         videoPlayer?.replaceCurrentItem(with: nil)
         videoPlayer = nil
@@ -671,6 +701,7 @@ final class GameScene: SKScene {
         videoReady = false
         videoStarted = false
         videoEnded = false
+        videoSeeking = false
         if let tmp = videoTempURL {
             try? FileManager.default.removeItem(at: tmp)
             videoTempURL = nil
@@ -1061,8 +1092,9 @@ final class GameScene: SKScene {
             breakIndex += 1; inBreak = false; breakIconShown = false
             hideArrows()
             healthBackground?.alpha = 1
-            backgroundNode?.alpha = 1 - cachedDim
-            videoNode?.alpha = 1 - cachedDim
+            currentBgAlpha = 1 - cachedDim
+            backgroundNode?.alpha = currentBgAlpha
+            if videoStarted && !videoEnded { videoNode?.alpha = currentBgAlpha }
         }
         guard breakIndex < map.breaks.count else { return }
         let b = map.breaks[breakIndex]
@@ -1080,9 +1112,9 @@ final class GameScene: SKScene {
         else if now > b.end - fadeOut { level = CGFloat((b.end - now) / max(1, fadeOut)) }
         else { level = 1 }
         level = max(0, min(1, level))
-        let breakAlpha = base + (bright - base) * level
-        backgroundNode?.alpha = breakAlpha
-        videoNode?.alpha = breakAlpha
+        currentBgAlpha = base + (bright - base) * level
+        backgroundNode?.alpha = currentBgAlpha
+        if videoStarted && !videoEnded { videoNode?.alpha = currentBgAlpha }
 
         if length > 2000, !breakIconShown, now >= b.start + length / 2 {
             breakIconShown = true
@@ -1736,6 +1768,7 @@ final class GameScene: SKScene {
         state = .paused
         pausedAt = CACurrentMediaTime()
         player?.pause()
+        videoNode?.pause()
         videoPlayer?.pause()
         Sounds.shared.stopLoop()
         Sounds.shared.startLoop("pause-loop", volume: 0.8)

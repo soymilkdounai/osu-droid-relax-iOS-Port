@@ -146,15 +146,17 @@ struct Beatmap {
                    !["mp4", "avi", "flv", "mov", "wmv", "m4v", "webm"].contains((name as NSString).pathExtension.lowercased()) {
                     map.background = name
                 }
-                if map.videoFile == nil, parts.count >= 3,
-                   (parts[0] == "Video" || parts[0] == "1"),
-                   let start = Double(parts[1].trimmingCharacters(in: .whitespaces)) {
-                    let raw = parts[2].trimmingCharacters(in: .whitespaces)
-                        .trimmingCharacters(in: CharacterSet(charactersIn: "\""))
-                        .replacingOccurrences(of: "\\", with: "/")
-                    if !raw.isEmpty {
-                        map.videoFile = raw
-                        map.videoOffset = start
+                if map.videoFile == nil, parts.count >= 3 {
+                    let eventType = parts[0].trimmingCharacters(in: .whitespaces).lowercased()
+                    if eventType == "video" || eventType == "1" {
+                        let start = Double(parts[1].trimmingCharacters(in: .whitespaces)) ?? 0
+                        let raw = parts[2].trimmingCharacters(in: .whitespaces)
+                            .trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+                            .replacingOccurrences(of: "\\", with: "/")
+                        if !raw.isEmpty {
+                            map.videoFile = raw
+                            map.videoOffset = start
+                        }
                     }
                 }
                 if parts.count >= 3, parts[0] == "2" || parts[0] == "Break",
