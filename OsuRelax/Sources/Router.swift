@@ -67,12 +67,18 @@ final class Router {
         }
         do {
             let map = try Beatmap.load(set.fileURL(diff))
-            let stars = record.stars ?? (diff.stars > 0 ? diff.stars : (droidStarRating(for: map) ?? 3))
-            let actualPP = Profile.performance(stars: stars, accuracy: record.accuracy,
-                                               misses: record.misses, mods: record.mods)
-            let fcPP = Profile.fcPerformance(stars: stars, n300: record.n300, n100: record.n100,
-                                             n50: record.n50, misses: record.misses,
-                                             accuracy: record.accuracy, mods: record.mods)
+            let akatsuki = Profile.performance(
+                map: map, mods: record.mods,
+                n300: record.n300, n100: record.n100, n50: record.n50,
+                misses: record.misses, maxCombo: record.maxCombo, accuracy: record.accuracy
+            )
+            let stars: Double = akatsuki.stars
+            let actualPP = akatsuki.pp
+            let fcPP = Profile.fcPerformance(
+                map: map, mods: record.mods,
+                n300: record.n300, n100: record.n100, n50: record.n50,
+                misses: record.misses, accuracy: record.accuracy
+            )
             let isFC = record.fullCombo ?? (record.misses == 0)
             let data = ResultData(
                 map: map,

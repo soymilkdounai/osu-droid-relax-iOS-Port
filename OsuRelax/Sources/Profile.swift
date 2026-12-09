@@ -1,5 +1,564 @@
 import UIKit
 
+// MARK: - Akatsuki RX PP Engine (osu_2019 port)
+
+enum AkatsukiPP {
+    struct Attributes: Codable {
+        let stars: Double
+        let aimStrain: Double
+        let speedStrain: Double
+        let ar: Double
+        let od: Double
+        let maxCombo: Int
+        let nCircles: Int
+        let nSliders: Int
+        let nSpinners: Int
+
+        var totalObjects: Int { nCircles + nSliders + nSpinners }
+    }
+
+    struct Result {
+        let stars: Double
+        let pp: Double
+        let aimPP: Double
+        let speedPP: Double
+        let accPP: Double
+    }
+
+    private struct DiffObject {
+        let time: Double
+        let pos: CGPoint
+        let lazyEndPos: CGPoint
+        let isSpinner: Bool
+        var travelDist: Double
+        var jumpDist: Double = 0
+        var deltaTime: Double = 0
+        var strainTime: Double = 50
+        var angle: Double? = nil
+    }
+
+    private static let lock = NSLock()
+    private static let ioQueue = DispatchQueue(label: "akatsuki.pp.cache.io", qos: .utility)
+    private static var cache: [String: Attributes] = loadDiskCache()
+    private static var dirtyCount = 0
+
+    private static var cacheURL: URL {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("akatsuki_rx_cache.json")
+    }
+
+    private static func loadDiskCache() -> [String: Attributes] {
+        (try? JSONDecoder().decode([String: Attributes].self, from: Data(contentsOf: cacheURL))) ?? [:]
+    }
+
+    private static func scheduleDiskSaveLocked(force: Bool = false) {
+        guard force || dirtyCount >= 8 else { return }
+        dirtyCount = 0
+        let snapshot = cache
+        let url = cacheURL
+        ioQueue.async {
+            if let data = try? JSONEncoder().encode(snapshot) {
+                try? data.write(to: url, options: .atomic)
+            }
+        }
+    }
+
+    private static func diffModSignature(_ mods: Mods) -> String {
+        var bits = 0
+        if mods.has(.easy) { bits |= 1 }
+        if mods.has(.hardRock) { bits |= 2 }
+        if mods.has(.doubleTime) || mods.has(.nightCore) { bits |= 4 }
+        if mods.has(.halfTime) { bits |= 8 }
+        return "\(bits)"
+    }
+
+    /// Computes and caches Akatsuki osu_2019 difficulty attributes from a parsed Beatmap.
+    static func attributes(for map: Beatmap, mods: Mods, mapKey: String? = nil) -> Attributes {
+        let key = (mapKey ?? "\(map.folder.lastPathComponent)/\(map.url.lastPathComponent)") + "|" + diffModSignature(mods)
+        lock.lock()
+        if let cached = cache[key] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        let attrs = calculateAttributes(map: map, mods: mods)
+
+        lock.lock()
+        cache[key] = attrs
+        dirtyCount += 1
+        scheduleDiskSaveLocked(force: true)
+        lock.unlock()
+        return attrs
+    }
+
+    /// Looks up cached attributes or parses the local .osu file once for a given mapKey + mods.
+    static func attributes(forMapKey mapKey: String, mods: Mods) -> Attributes? {
+        let key = mapKey + "|" + diffModSignature(mods)
+        lock.lock()
+        if let cached = cache[key] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        guard let url = beatmapURL(forMapKey: mapKey),
+              let map = try? Beatmap.load(url) else { return nil }
+        let attrs = calculateAttributes(map: map, mods: mods)
+
+        lock.lock()
+        cache[key] = attrs
+        dirtyCount += 1
+        scheduleDiskSaveLocked(force: false)
+        lock.unlock()
+        return attrs
+    }
+
+    private static func beatmapURL(forMapKey key: String) -> URL? {
+        let parts = key.split(separator: "/", maxSplits: 1).map(String.init)
+        guard parts.count == 2,
+              let set = Library.sets.first(where: { $0.folder == parts[0] }),
+              let diff = set.diffs.first(where: { $0.file == parts[1] }) else { return nil }
+        return set.fileURL(diff)
+    }
+
+    // MARK: - osu_2019 Star & Strain Calculation
+
+    static func effectiveAR(baseAR: Double, rate: Double) -> Double {
+        let preempt = baseAR < 5.0 ? 1200.0 + 600.0 * (5.0 - baseAR) / 5.0
+                                   : 1200.0 - 750.0 * (baseAR - 5.0) / 5.0
+        let scaled = preempt / max(0.5, rate)
+        return scaled > 1200.0 ? (1800.0 - scaled) / 120.0
+                               : (1200.0 - scaled) / 150.0 + 5.0
+    }
+
+    static func effectiveOD(baseOD: Double, rate: Double) -> Double {
+        let hw300 = 79.5 - 6.0 * baseOD
+        let scaled = hw300 / max(0.5, rate)
+        return (79.5 - scaled) / 6.0
+    }
+
+    private static func calculateAttributes(map: Beatmap, mods: Mods) -> Attributes {
+        let diff = Difficulty(map: map, mods: mods)
+        let rate = max(0.5, mods.rate)
+        let cs = Double(diff.cs)
+        let ar = effectiveAR(baseAR: Double(diff.ar), rate: rate)
+        let od = effectiveOD(baseOD: Double(diff.od), rate: rate)
+        let hardRock = mods.has(.hardRock)
+
+        var nCircles = 0
+        var nSliders = 0
+        var nSpinners = 0
+        for obj in map.objects {
+            switch obj.kind {
+            case .circle: nCircles += 1
+            case .slider: nSliders += 1
+            case .spinner: nSpinners += 1
+            }
+        }
+
+        let maxCombo = max(1, map.maxCombo)
+        guard map.objects.count >= 2 else {
+            return Attributes(stars: 0, aimStrain: 0, speedStrain: 0, ar: ar, od: od,
+                              maxCombo: maxCombo, nCircles: nCircles, nSliders: nSliders, nSpinners: nSpinners)
+        }
+
+        let radius = max(1.0, 64.0 * (1.0 - 0.7 * (cs - 5.0) / 5.0) / 2.0)
+        var scalingFactor = 50.0 / radius
+        if radius < 30.0 {
+            let smallCircleBonus = min(30.0 - radius, 5.0) / 50.0
+            scalingFactor *= 1.0 + smallCircleBonus
+        }
+
+        let stackScale = (1.0 - 0.7 * (cs - 5.0) / 5.0) / 2.0
+        let followRadius = radius * 2.4
+
+        func transform(_ p: CGPoint, stackOffset: Double) -> CGPoint {
+            let x = Double(p.x) + stackOffset
+            let y = (hardRock ? 384.0 - Double(p.y) : Double(p.y)) + stackOffset
+            return CGPoint(x: x, y: y)
+        }
+
+        var diffObjects: [DiffObject] = []
+        diffObjects.reserveCapacity(map.objects.count)
+
+        for obj in map.objects {
+            let stackOffset = Double(obj.stackHeight) * -6.4 * stackScale
+            let startPos = transform(obj.position, stackOffset: stackOffset)
+            var lazyEnd = startPos
+            var travelDist = 0.0
+
+            if case let .slider(path, spans, _, _) = obj.kind {
+                var cursor = startPos
+                let stepsPerSpan = 8
+                let clampedSpans = min(max(1, spans), 16)
+                for span in 0..<clampedSpans {
+                    let reverse = (span % 2 == 1)
+                    for step in 1...stepsPerSpan {
+                        let rawT = Double(step) / Double(stepsPerSpan)
+                        let t = reverse ? (1.0 - rawT) : rawT
+                        let sample = transform(path.position(at: t), stackOffset: stackOffset)
+                        let dx = Double(sample.x - cursor.x)
+                        let dy = Double(sample.y - cursor.y)
+                        let dist = hypot(dx, dy)
+                        if dist > followRadius {
+                            let move = dist - followRadius
+                            let ux = dx / dist
+                            let uy = dy / dist
+                            cursor = CGPoint(x: Double(cursor.x) + ux * move,
+                                             y: Double(cursor.y) + uy * move)
+                            travelDist += move
+                        }
+                    }
+                }
+                lazyEnd = cursor
+                travelDist *= scalingFactor
+            }
+
+            diffObjects.append(DiffObject(
+                time: obj.time,
+                pos: startPos,
+                lazyEndPos: lazyEnd,
+                isSpinner: obj.isSpinner,
+                travelDist: travelDist
+            ))
+        }
+
+        for i in 1..<diffObjects.count {
+            let curr = diffObjects[i]
+            let prev = diffObjects[i - 1]
+            let dt = max(1.0, (curr.time - prev.time) / rate)
+            diffObjects[i].deltaTime = dt
+            diffObjects[i].strainTime = max(50.0, dt)
+
+            if !curr.isSpinner && !prev.isSpinner {
+                let dx = Double(curr.pos.x - prev.lazyEndPos.x)
+                let dy = Double(curr.pos.y - prev.lazyEndPos.y)
+                diffObjects[i].jumpDist = hypot(dx, dy) * scalingFactor
+
+                if i >= 2 && !diffObjects[i - 2].isSpinner {
+                    let prevPrev = diffObjects[i - 2]
+                    let v1x = Double(prevPrev.lazyEndPos.x - prev.pos.x)
+                    let v1y = Double(prevPrev.lazyEndPos.y - prev.pos.y)
+                    let v2x = Double(curr.pos.x - prev.lazyEndPos.x)
+                    let v2y = Double(curr.pos.y - prev.lazyEndPos.y)
+                    let len1 = hypot(v1x, v1y)
+                    let len2 = hypot(v2x, v2y)
+                    if len1 > 1e-4 && len2 > 1e-4 {
+                        let cosA = max(-1.0, min(1.0, (v1x * v2x + v1y * v2y) / (len1 * len2)))
+                        diffObjects[i].angle = acos(cosA)
+                    }
+                }
+            }
+        }
+
+        let sectionLength = 400.0 * rate
+        let aimValue = computeSkillDifficulty(
+            objects: diffObjects,
+            rate: rate,
+            sectionLength: sectionLength,
+            decayBase: 0.15,
+            skillMultiplier: 26.25,
+            evaluator: aimStrainOf
+        )
+        let speedValue = computeSkillDifficulty(
+            objects: diffObjects,
+            rate: rate,
+            sectionLength: sectionLength,
+            decayBase: 0.30,
+            skillMultiplier: 1400.0,
+            evaluator: speedStrainOf
+        )
+
+        let difficultyMultiplier = 0.0675
+        let aimStrain = sqrt(max(0.0, aimValue)) * difficultyMultiplier
+        let speedStrain = sqrt(max(0.0, speedValue)) * difficultyMultiplier
+        let stars = aimStrain + speedStrain + abs(aimStrain - speedStrain) / 2.0
+
+        return Attributes(
+            stars: stars,
+            aimStrain: aimStrain,
+            speedStrain: speedStrain,
+            ar: ar,
+            od: od,
+            maxCombo: maxCombo,
+            nCircles: nCircles,
+            nSliders: nSliders,
+            nSpinners: nSpinners
+        )
+    }
+
+    private static func aimStrainOf(_ objects: [DiffObject], _ i: Int) -> Double {
+        let curr = objects[i]
+        let prev = objects[i - 1]
+        if curr.isSpinner || prev.isSpinner { return 0 }
+
+        let angleBonusBegin = Double.pi / 3.0
+        let timingThreshold = 107.0
+        var result = 0.0
+
+        if let angle = curr.angle, i >= 2, !objects[i - 2].isSpinner, angle > angleBonusBegin {
+            let prevDist = prev.jumpDist
+            let currDist = curr.jumpDist
+            let sinTerm = sin(min(angle, 2.0 * Double.pi / 3.0) - angleBonusBegin)
+            let angleBonus = sqrt(max(0.0, prevDist - 90.0)) * sqrt(max(0.0, currDist - 90.0)) * sinTerm * sinTerm
+            result = 1.5 * pow(max(0.0, angleBonus), 0.99) / max(timingThreshold, prev.strainTime)
+        }
+
+        let jumpExp = pow(max(0.0, curr.jumpDist), 0.99)
+        let travelExp = pow(max(0.0, prev.travelDist), 0.99)
+        return max(
+            result + jumpExp / max(curr.strainTime, timingThreshold),
+            (sqrt(travelExp * jumpExp) + jumpExp + travelExp) / curr.strainTime
+        )
+    }
+
+    private static func speedStrainOf(_ objects: [DiffObject], _ i: Int) -> Double {
+        let curr = objects[i]
+        let prev = objects[i - 1]
+        if curr.isSpinner || prev.isSpinner { return 0 }
+
+        let singleSpacing = 125.0
+        let minSpeedBonus = 75.0
+        let maxSpeedBonus = 45.0
+        let speedBalancing = 40.0
+
+        let distance = min(singleSpacing, prev.travelDist + curr.jumpDist)
+        let deltaTime = max(maxSpeedBonus, curr.deltaTime)
+
+        var speedBonus = 1.0
+        if deltaTime < minSpeedBonus {
+            let ratio = (minSpeedBonus - deltaTime) / speedBalancing
+            speedBonus += ratio * ratio
+        }
+
+        var angleBonus = 1.0
+        if let angle = curr.angle, angle < Double.pi / 2.0 {
+            let s = sin(1.5 * (Double.pi / 2.0 - angle))
+            angleBonus = 1.0 + (s * s) / 3.57
+            if angle < Double.pi / 3.0 {
+                let extra = sin(1.5 * (Double.pi / 3.0 - angle))
+                angleBonus += (extra * extra) / 3.57
+            }
+        }
+
+        return (1.0 + (speedBonus - 1.0) * 0.75)
+            * angleBonus
+            * (0.95 + speedBonus * pow(distance / singleSpacing, 3.5))
+            / curr.strainTime
+    }
+
+    private static func computeSkillDifficulty(
+        objects: [DiffObject],
+        rate: Double,
+        sectionLength: Double,
+        decayBase: Double,
+        skillMultiplier: Double,
+        evaluator: ([DiffObject], Int) -> Double
+    ) -> Double {
+        guard objects.count >= 2 else { return 0 }
+
+        var peaks: [Double] = []
+        var currentStrain = 0.0
+        var currentPeak = 0.0
+        var currentSectionEnd = ceil(objects[0].time / sectionLength) * sectionLength
+        var prevTime = objects[0].time
+
+        for i in 1..<objects.count {
+            let obj = objects[i]
+            while obj.time > currentSectionEnd {
+                peaks.append(currentPeak)
+                let decayTime = max(0.0, (currentSectionEnd - prevTime) / 1000.0 / rate)
+                currentPeak = currentStrain * pow(decayBase, decayTime)
+                currentSectionEnd += sectionLength
+            }
+
+            let dtSec = max(0.0, (obj.time - prevTime) / 1000.0 / rate)
+            currentStrain = currentStrain * pow(decayBase, dtSec) + evaluator(objects, i) * skillMultiplier
+            if currentStrain > currentPeak {
+                currentPeak = currentStrain
+            }
+            prevTime = obj.time
+        }
+        peaks.append(currentPeak)
+
+        peaks.sort(by: >)
+        var difficulty = 0.0
+        var weight = 1.0
+        for p in peaks {
+            difficulty += p * weight
+            weight *= 0.9
+        }
+        return difficulty
+    }
+
+    // MARK: - Akatsuki RX Performance Calculation
+
+    static func calculatePP(
+        attrs: Attributes,
+        mods: Mods,
+        accuracy: Double,
+        n300: Int?,
+        n100: Int?,
+        n50: Int?,
+        misses: Int,
+        maxCombo: Int?
+    ) -> Result {
+        let hasHitCounts = (n300 != nil || n100 != nil || n50 != nil)
+        let suppliedHits = hasHitCounts ? ((n300 ?? 0) + (n100 ?? 0) + (n50 ?? 0) + max(0, misses)) : 0
+        let totalHitsInt = max(1, suppliedHits > 0 ? suppliedHits : max(1, attrs.totalObjects))
+        let totalHits = Double(totalHitsInt)
+        let acc = max(0.0, min(1.0, accuracy))
+        let missCount = max(0, misses)
+        let combo = max(0, maxCombo ?? attrs.maxCombo)
+
+        let count50 = max(0, n50 ?? 0)
+        let count100 = max(0, n100 ?? 0)
+        let count300 = max(0, n300 ?? max(0, totalHitsInt - count100 - count50 - missCount))
+
+        // Effective miss count (includes sliderbreak estimation from combo)
+        var comboBasedMissCount = 0.0
+        if attrs.nSliders > 0 && attrs.maxCombo > 0 {
+            let fcThreshold = Double(attrs.maxCombo) - 0.1 * Double(attrs.nSliders)
+            if Double(combo) < fcThreshold {
+                comboBasedMissCount = fcThreshold / max(1.0, Double(combo))
+            }
+        }
+        comboBasedMissCount = min(comboBasedMissCount, Double(count100 + count50 + missCount))
+        let effectiveMissCount = min(totalHits, max(Double(missCount), floor(comboBasedMissCount)))
+
+        // Length bonus (Akatsuki osu_2019)
+        let lenBonus = 0.88
+            + 0.4 * min(1.0, totalHits / 2000.0)
+            + (totalHits > 2000.0 ? 0.5 * log10(totalHits / 2000.0) : 0.0)
+
+        // Miss penalty (Akatsuki osu_2019)
+        let missPenalty: Double
+        if effectiveMissCount > 0 {
+            let missRatio = min(1.0, effectiveMissCount / totalHits)
+            missPenalty = 0.97 * pow(max(0.0, 1.0 - sqrt(missRatio)), 1.0 + effectiveMissCount / 1.5)
+        } else {
+            missPenalty = 1.0
+        }
+
+        let ar = attrs.ar
+        let od = attrs.od
+        let isRelax = mods.relaxLike
+
+        // --- Aim value ---
+        var aimValue = pow(5.0 * max(1.0, attrs.aimStrain / 0.0675) - 4.0, 3.0) / 100_000.0
+        aimValue *= lenBonus
+        aimValue *= missPenalty
+
+        var arFactor = 0.0
+        if ar > 10.33 {
+            arFactor = 0.3 * (ar - 10.33)
+        } else if ar < 8.0 {
+            arFactor = 0.01 * (8.0 - ar)
+        }
+        aimValue *= 1.0 + min(arFactor, arFactor * (totalHits / 1000.0))
+
+        if mods.has(.hidden) {
+            aimValue *= 1.0 + 0.05 * max(0.0, 11.0 - ar)
+        }
+
+        aimValue *= 0.5 + acc / 2.0
+        aimValue *= 0.98 + (od * od) / 2500.0
+
+        // --- Speed value ---
+        var speedValue = pow(5.0 * max(1.0, attrs.speedStrain / 0.0675) - 4.0, 3.0) / 100_000.0
+        speedValue *= lenBonus
+        speedValue *= missPenalty
+
+        if ar > 10.33 {
+            let speedAR = 0.3 * (ar - 10.33)
+            speedValue *= 1.0 + min(speedAR, speedAR * (totalHits / 1000.0))
+        }
+        if mods.has(.hidden) {
+            speedValue *= 1.0 + 0.04 * max(0.0, 12.0 - ar)
+        }
+
+        speedValue *= (0.95 + (od * od) / 750.0) * pow(acc, (14.5 - max(od, 8.0)) / 2.0)
+        speedValue *= pow(0.98, max(0.0, Double(count50) - totalHits / 500.0))
+
+        // Akatsuki Relax streams nerf & speed scaling
+        if isRelax {
+            let streamsNerf = attrs.aimStrain / max(0.01, attrs.speedStrain)
+            if streamsNerf < 1.09 {
+                let accFactor = abs(1.0 - acc)
+                let accDepression = max(0.0, 0.86 - accFactor)
+                speedValue *= accDepression * 0.55
+            } else {
+                speedValue *= 0.45
+            }
+        }
+
+        // --- Accuracy value ---
+        let nCircles = min(attrs.nCircles, totalHitsInt)
+        let betterAcc: Double
+        if hasHitCounts && attrs.nCircles > 0 && attrs.nCircles <= totalHitsInt && totalHitsInt <= attrs.totalObjects {
+            let num = Double((count300 - (totalHitsInt - nCircles)) * 6 + count100 * 2 + count50)
+            betterAcc = max(0.0, min(1.0, num / Double(nCircles * 6)))
+        } else {
+            betterAcc = acc
+        }
+
+        var accValue = pow(1.52163, od) * pow(betterAcc, 24.0) * 2.83
+        accValue *= min(1.15, pow(Double(max(1, nCircles)) / 1000.0, 0.3))
+        if mods.has(.hidden) {
+            accValue *= 1.08
+        }
+
+        // --- Total PP ---
+        var multiplier = 1.12
+        if mods.has(.noFail) {
+            multiplier *= max(0.90, 1.0 - 0.02 * effectiveMissCount)
+        }
+
+        let total = pow(
+            pow(max(0.0, aimValue), 1.1) + pow(max(0.0, speedValue), 1.1) + pow(max(0.0, accValue), 1.1),
+            1.0 / 1.1
+        ) * multiplier
+
+        return Result(
+            stars: attrs.stars,
+            pp: total.isFinite ? max(0.0, total) : 0.0,
+            aimPP: aimValue,
+            speedPP: speedValue,
+            accPP: accValue
+        )
+    }
+
+    /// Fallback when the .osu file is unavailable (e.g., deleted beatmap in BP history).
+    static func fallbackAttributes(stars: Double, mods: Mods) -> Attributes {
+        var scaledStars = max(0.0, stars) * pow(max(0.5, mods.rate), 0.42)
+        if mods.has(.hardRock) { scaledStars *= 1.06 }
+        if mods.has(.easy) { scaledStars *= 0.85 }
+        let aim = scaledStars * 0.54
+        let speed = scaledStars * 0.373
+        let baseAR = min(10.0, max(5.0, 7.5 + (scaledStars - 3.0) * 0.5))
+        let baseOD = min(10.0, max(5.0, 7.0 + (scaledStars - 3.0) * 0.5))
+        return Attributes(
+            stars: scaledStars,
+            aimStrain: aim,
+            speedStrain: speed,
+            ar: effectiveAR(baseAR: mods.has(.hardRock) ? min(10.0, baseAR * 1.4) : baseAR, rate: mods.rate),
+            od: effectiveOD(baseOD: mods.has(.hardRock) ? min(10.0, baseOD * 1.4) : baseOD, rate: mods.rate),
+            maxCombo: 800,
+            nCircles: 550,
+            nSliders: 245,
+            nSpinners: 5
+        )
+    }
+
+    /// Akatsuki Bonus PP: 416.6667 * (1 - 0.995^score_count)
+    static func bonusPP(scoreCount: Int) -> Double {
+        guard scoreCount > 0 else { return 0 }
+        return 416.6667 * (1.0 - pow(0.995, Double(scoreCount)))
+    }
+}
+
 /// Local "fake profile" shown on the main menu: a name, a square icon, and stats worked out from your own plays.
 enum Profile {
     static var name: String {
@@ -42,17 +601,18 @@ enum Profile {
         let diffName: String
     }
 
-    /// Weighted like osu!: each map's best-PP play, strongest first, each worth 95% of the previous.
+    /// Akatsuki total PP: top 100 maps weighted by 0.95^index + bonus PP.
     static func stats() -> Stats {
         let ranked = ScoreStore.bestByPPPerMap()
         guard !ranked.isEmpty else { return Stats(pp: 0, accuracy: 1, plays: 0) }
         var pp = 0.0, acc = 0.0, weights = 0.0
-        for (i, record) in ranked.enumerated() {
+        for (i, record) in ranked.prefix(100).enumerated() {
             let w = pow(0.95, Double(i))
             pp += performance(record) * w
             acc += record.accuracy * w
             weights += w
         }
+        pp += AkatsukiPP.bonusPP(scoreCount: ranked.count)
         return Stats(pp: pp, accuracy: acc / max(1e-9, weights), plays: ScoreStore.count)
     }
 
@@ -64,7 +624,7 @@ enum Profile {
             .diffs.first { $0.file == parts[1] }?.stars
     }
 
-    /// Mod multiplier for local PP estimates (accounts for speed rate, HR, HD, NF).
+    /// Kept for compatibility with existing callers.
     static func modMultiplier(_ mods: Mods) -> Double {
         var m = pow(max(0.5, mods.rate), 1.5)
         if mods.has(.hardRock) { m *= 1.12 }
@@ -73,16 +633,61 @@ enum Profile {
         return m
     }
 
-    /// Local performance estimate from star rating, accuracy, misses and mods.
-    static func performance(stars: Double, accuracy: Double, misses: Int, mods: Mods) -> Double {
-        let s = max(0, stars)
-        let acc = max(0, min(1, accuracy))
-        return 12 * s * s * pow(acc, 6) * pow(0.97, Double(max(0, misses))) * modMultiplier(mods)
+    /// Exact Akatsuki RX PP calculation directly from a loaded Beatmap.
+    static func performance(map: Beatmap, mods: Mods, n300: Int, n100: Int, n50: Int,
+                            misses: Int, maxCombo: Int, accuracy: Double) -> (stars: Double, pp: Double) {
+        let attrs = AkatsukiPP.attributes(for: map, mods: mods)
+        let res = AkatsukiPP.calculatePP(
+            attrs: attrs, mods: mods, accuracy: accuracy,
+            n300: n300, n100: n100, n50: n50, misses: misses, maxCombo: maxCombo
+        )
+        return (res.stars, res.pp)
     }
 
+    /// Exact Akatsuki RX FC PP calculation directly from a loaded Beatmap.
+    static func fcPerformance(map: Beatmap, mods: Mods, n300: Int, n100: Int, n50: Int,
+                              misses: Int, accuracy: Double) -> Double {
+        let attrs = AkatsukiPP.attributes(for: map, mods: mods)
+        let fcAcc = fcAccuracy(n300: n300, n100: n100, n50: n50, misses: misses, fallback: accuracy)
+        return AkatsukiPP.calculatePP(
+            attrs: attrs, mods: mods, accuracy: fcAcc,
+            n300: n300 + misses, n100: n100, n50: n50, misses: 0, maxCombo: attrs.maxCombo
+        ).pp
+    }
+
+    /// Exact Akatsuki RX SS PP for Song Select preview (uses .osu cache when available).
+    static func ssPerformance(forMapKey key: String, mods: Mods, fallbackStars: Double) -> Double {
+        let attrs = AkatsukiPP.attributes(forMapKey: key, mods: mods)
+            ?? AkatsukiPP.fallbackAttributes(stars: fallbackStars, mods: mods)
+        return AkatsukiPP.calculatePP(
+            attrs: attrs, mods: mods, accuracy: 1.0,
+            n300: attrs.totalObjects, n100: 0, n50: 0, misses: 0, maxCombo: attrs.maxCombo
+        ).pp
+    }
+
+    /// Fallback Akatsuki RX PP when only star rating / accuracy / misses / mods are supplied.
+    static func performance(stars: Double, accuracy: Double, misses: Int, mods: Mods) -> Double {
+        let attrs = AkatsukiPP.fallbackAttributes(stars: stars, mods: mods)
+        return AkatsukiPP.calculatePP(
+            attrs: attrs, mods: mods, accuracy: accuracy,
+            n300: nil, n100: nil, n50: nil, misses: misses, maxCombo: attrs.maxCombo
+        ).pp
+    }
+
+    /// Full Akatsuki RX PP for a saved ScoreRecord (parses/caches .osu attributes automatically).
     static func performance(_ r: ScoreRecord) -> Double {
-        let stars = r.stars ?? resolvedStars(forMapKey: r.map) ?? 3
-        return performance(stars: stars, accuracy: r.accuracy, misses: r.misses, mods: r.mods)
+        if let attrs = AkatsukiPP.attributes(forMapKey: r.map, mods: r.mods) {
+            return AkatsukiPP.calculatePP(
+                attrs: attrs, mods: r.mods, accuracy: r.accuracy,
+                n300: r.n300, n100: r.n100, n50: r.n50, misses: r.misses, maxCombo: r.maxCombo
+            ).pp
+        }
+        let fallbackStars = r.stars ?? resolvedStars(forMapKey: r.map) ?? 3
+        let attrs = AkatsukiPP.fallbackAttributes(stars: fallbackStars, mods: r.mods)
+        return AkatsukiPP.calculatePP(
+            attrs: attrs, mods: r.mods, accuracy: r.accuracy,
+            n300: r.n300, n100: r.n100, n50: r.n50, misses: r.misses, maxCombo: r.maxCombo
+        ).pp
     }
 
     /// Accuracy if every miss had been hit as a 300.
@@ -97,13 +702,21 @@ enum Profile {
     static func fcPerformance(stars: Double, n300: Int, n100: Int, n50: Int, misses: Int,
                               accuracy: Double, mods: Mods) -> Double {
         let fcAcc = fcAccuracy(n300: n300, n100: n100, n50: n50, misses: misses, fallback: accuracy)
-        return performance(stars: stars, accuracy: fcAcc, misses: 0, mods: mods)
+        let attrs = AkatsukiPP.fallbackAttributes(stars: stars, mods: mods)
+        return AkatsukiPP.calculatePP(
+            attrs: attrs, mods: mods, accuracy: fcAcc,
+            n300: n300 + misses, n100: n100, n50: n50, misses: 0, maxCombo: attrs.maxCombo
+        ).pp
     }
 
     static func fcPerformance(_ r: ScoreRecord) -> Double {
-        let stars = r.stars ?? resolvedStars(forMapKey: r.map) ?? 3
-        return fcPerformance(stars: stars, n300: r.n300, n100: r.n100, n50: r.n50,
-                             misses: r.misses, accuracy: r.accuracy, mods: r.mods)
+        let fcAcc = fcAccuracy(n300: r.n300, n100: r.n100, n50: r.n50, misses: r.misses, fallback: r.accuracy)
+        let attrs = AkatsukiPP.attributes(forMapKey: r.map, mods: r.mods)
+            ?? AkatsukiPP.fallbackAttributes(stars: r.stars ?? resolvedStars(forMapKey: r.map) ?? 3, mods: r.mods)
+        return AkatsukiPP.calculatePP(
+            attrs: attrs, mods: r.mods, accuracy: fcAcc,
+            n300: r.n300 + r.misses, n100: r.n100, n50: r.n50, misses: 0, maxCombo: attrs.maxCombo
+        ).pp
     }
 
     static func ssPerformance(stars: Double, mods: Mods) -> Double {
@@ -114,12 +727,12 @@ enum Profile {
     static func bestPerformances() -> [BPEntry] {
         let ranked = ScoreStore.bestByPPPerMap()
         return ranked.enumerated().map { index, r in
-            let stars = r.stars ?? resolvedStars(forMapKey: r.map) ?? 3
-            let raw = performance(stars: stars, accuracy: r.accuracy, misses: r.misses, mods: r.mods)
-            let fc = fcPerformance(stars: stars, n300: r.n300, n100: r.n100, n50: r.n50,
-                                   misses: r.misses, accuracy: r.accuracy, mods: r.mods)
-            let ss = ssPerformance(stars: stars, mods: r.mods)
-            let w = pow(0.95, Double(index))
+            let attrs = AkatsukiPP.attributes(forMapKey: r.map, mods: r.mods)
+            let stars = attrs?.stars ?? r.stars ?? resolvedStars(forMapKey: r.map) ?? 3
+            let raw = performance(r)
+            let fc = fcPerformance(r)
+            let ss = ssPerformance(forMapKey: r.map, mods: r.mods, fallbackStars: stars)
+            let w = index < 100 ? pow(0.95, Double(index)) : 0
             let (title, diff) = resolveTitleAndDiff(for: r)
             return BPEntry(
                 rank: index + 1,
@@ -316,7 +929,7 @@ final class BestPerformanceController: UIViewController, UITableViewDataSource, 
 
         let ppCaption = UILabel()
         ppCaption.translatesAutoresizingMaskIntoConstraints = false
-        ppCaption.text = L10n.t("总加权 PP", "Total Weighted PP")
+        ppCaption.text = L10n.t("Akatsuki RX 总 PP", "Akatsuki RX Total PP")
         ppCaption.font = .systemFont(ofSize: 11, weight: .semibold)
         ppCaption.textColor = UIColor(white: 1, alpha: 0.55)
         ppCaption.textAlignment = .right
@@ -387,7 +1000,6 @@ final class BestPerformanceController: UIViewController, UITableViewDataSource, 
             Router.shared.showHistoricalResult(for: e.record, returnToMenu: fromMenu)
             return
         }
-        // Fallback when the beatmap file was removed from the device.
         let r = e.record
         let modsText = r.mods.list.isEmpty ? "No Mod" : r.mods.list.map(\.acronym).joined(separator: " ")
         let dateText = dateFormatter.string(from: Date(timeIntervalSince1970: r.date))
@@ -411,7 +1023,6 @@ final class BestPerformanceController: UIViewController, UITableViewDataSource, 
         alert.addAction(UIAlertAction(title: "OK", style: .default))
         present(alert, animated: true)
     }
-
 }
 
 private final class BPCell: UITableViewCell {

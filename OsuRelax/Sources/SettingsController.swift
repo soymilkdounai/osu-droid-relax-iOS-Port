@@ -72,6 +72,7 @@ final class SettingsController: UITableViewController, UIDocumentPickerDelegate,
             (L10n.t("游戏画面与玩法", "Gameplay"), [
                 .slider(L10n.t("背景亮度（暗化程度）", "Background dim (brightness)"), "bgbrightness", 0, 100, "%"),
                 .toggle(L10n.t("保持背景图原始宽高比", "Keep background aspect ratio"), "keepBackgroundAspectRatio"),
+                .toggle(L10n.t("播放背景视频", "Background video"), "backgroundVideo"),
                 .slider(L10n.t("游戏区域缩放", "Playfield size"), "playfieldSize", 50, 100, "%"),
                 .toggle(L10n.t("显示游戏区域边框", "Show playfield border"), "displayPlayfieldBorder"),
                 .toggle(L10n.t("隐藏游玩界面 HUD", "Hide in-game UI"), "hideInGameUI"),
