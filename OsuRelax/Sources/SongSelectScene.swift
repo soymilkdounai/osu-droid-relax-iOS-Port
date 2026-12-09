@@ -907,6 +907,7 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
                 if let idx = candidates.min(by: { $0.1 < $1.1 })?.0, idx >= 0, idx < rows.count {
                     longPressRowIndex = idx
                     pressHaptic.prepare()
+                    rowNodes[idx]?.run(.scale(to: 0.97, duration: 0.12), withKey: "rowPressScale")
                     run(.sequence([
                         .wait(forDuration: 0.45),
                         .run { [weak self] in self?.handleRowLongPress() }
@@ -925,7 +926,7 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let t = touches.first, let start = touchStart else { return }
         let p = t.location(in: self)
-        if hypot(p.x - start.x, p.y - start.y) > 12 {
+        if hypot(p.x - start.x, p.y - start.y) > 28 {
             cancelScoreLongPress()
         }
         if !dragging, (startedOnList || startedOnScores), abs(p.y - start.y) > 14 { dragging = true }
@@ -985,7 +986,10 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
     private func cancelScoreLongPress() {
         removeAction(forKey: "scoreLongPress")
         removeAction(forKey: "rowLongPress")
-        longPressRowIndex = nil
+        if let rowIdx = longPressRowIndex {
+            rowNodes[rowIdx]?.run(.scale(to: 1.0, duration: 0.1), withKey: "rowPressScale")
+            longPressRowIndex = nil
+        }
         if let idx = longPressIndex {
             highlightScoreCard(at: idx, highlighted: false)
             longPressIndex = nil
@@ -995,6 +999,7 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
     private func handleRowLongPress() {
         guard let idx = longPressRowIndex, idx >= 0, idx < rows.count, !dragging else { return }
         longPressTriggered = true
+        rowNodes[idx]?.run(.scale(to: 1.0, duration: 0.1), withKey: "rowPressScale")
         longPressRowIndex = nil
         pressHaptic.impactOccurred()
         Sounds.shared.play("menuclick")
