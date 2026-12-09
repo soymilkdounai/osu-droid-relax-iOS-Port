@@ -246,10 +246,6 @@ final class BestPerformanceController: UIViewController, UITableViewDataSource, 
             emptyLabel.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -32)
         ])
 
-        let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
-        longPress.minimumPressDuration = 0.45
-        tableView.addGestureRecognizer(longPress)
-
         reloadData()
         Library.ensureLoaded { [weak self] in
             self?.reloadData()
@@ -416,40 +412,6 @@ final class BestPerformanceController: UIViewController, UITableViewDataSource, 
         present(alert, animated: true)
     }
 
-    func tableView(_ tableView: UITableView,
-                   trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath) -> UISwipeActionsConfiguration? {
-        let entry = entries[indexPath.row]
-        let deleteAction = UIContextualAction(style: .destructive, title: L10n.t("移除", "Delete")) { [weak self] _, _, done in
-            self?.confirmDelete(entry)
-            done(true)
-        }
-        return UISwipeActionsConfiguration(actions: [deleteAction])
-    }
-
-    @objc private func handleLongPress(_ gesture: UILongPressGestureRecognizer) {
-        guard gesture.state == .began else { return }
-        let pt = gesture.location(in: tableView)
-        guard let indexPath = tableView.indexPathForRow(at: pt),
-              indexPath.row < entries.count else { return }
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-        confirmDelete(entries[indexPath.row])
-    }
-
-    private func confirmDelete(_ entry: Profile.BPEntry) {
-        let r = entry.record
-        let titleText = entry.diffName.isEmpty ? entry.displayTitle : "\(entry.displayTitle) [\(entry.diffName)]"
-        let replayNote = ReplayStore.exists(r.replayFile) ? L10n.t("\n关联的回放文件也将一并删除。", "\nThe linked replay file will also be deleted.") : ""
-        let msg = String(format: "BP #%d  •  %.1f pp  •  %.2f%%  •  %dx%@\n\(L10n.t("此操作无法撤销。", "This action cannot be undone."))",
-                         entry.rank, entry.rawPP, r.accuracy * 100, r.maxCombo, replayNote)
-        let alert = UIAlertController(title: L10n.t("从 BP 榜中移除？", "Remove from BP List?"), message: msg, preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: L10n.t("移除", "Remove"), style: .destructive) { [weak self] _ in
-            ScoreStore.delete(r, keepPeak: false)
-            Sounds.shared.play("menuhit")
-            self?.reloadData()
-        })
-        alert.addAction(UIAlertAction(title: L10n.t("取消", "Cancel"), style: .cancel))
-        present(alert, animated: true)
-    }
 }
 
 private final class BPCell: UITableViewCell {
