@@ -200,6 +200,7 @@ final class GameScene: SKScene {
     private var videoStarted = false
     private var videoEnded = false
     private var videoReady = false
+    private var videoShowing = false
     private var videoSeeking = false
     private var currentBgAlpha: CGFloat = 0.5
     private var lastVideoSyncHost: CFTimeInterval = 0
@@ -620,6 +621,15 @@ final class GameScene: SKScene {
         videoReady = true
     }
 
+    private func setVideoVisible(_ visible: Bool) {
+        videoShowing = visible
+        videoNode?.alpha = visible ? currentBgAlpha : 0
+        backgroundNode?.isHidden = visible
+        if !visible {
+            backgroundNode?.alpha = currentBgAlpha
+        }
+    }
+
     private func updateBackgroundVideo(now: Double, forceSeek: Bool = false) {
         guard videoReady, let vp = videoPlayer, let vn = videoNode else { return }
         let targetSec = (now - map.videoOffset) / 1000.0
@@ -630,7 +640,7 @@ final class GameScene: SKScene {
                 videoStarted = false
                 videoSeeking = false
             }
-            if vn.alpha > 0 { vn.alpha = 0 }
+            if videoShowing || vn.alpha > 0 { setVideoVisible(false) }
             return
         }
         if targetSec >= videoDuration - 0.05 {
@@ -640,7 +650,7 @@ final class GameScene: SKScene {
                 videoSeeking = false
                 vn.pause()
                 vp.pause()
-                vn.alpha = 0
+                setVideoVisible(false)
             }
             return
         }
@@ -660,13 +670,15 @@ final class GameScene: SKScene {
                     guard self.state == .playing, self.videoStarted, !self.videoEnded else { return }
                     self.videoNode?.play()
                     self.videoPlayer?.playImmediately(atRate: Float(self.mods.rate))
-                    self.videoNode?.alpha = self.currentBgAlpha
+                    self.setVideoVisible(true)
                 }
             }
             return
         }
         if !videoSeeking {
-            if abs(vn.alpha - currentBgAlpha) > 0.005 {
+            if !videoShowing {
+                setVideoVisible(true)
+            } else if abs(vn.alpha - currentBgAlpha) > 0.005 {
                 vn.alpha = currentBgAlpha
             }
             if host - lastVideoSyncHost >= 0.5 {
@@ -702,6 +714,7 @@ final class GameScene: SKScene {
         videoStarted = false
         videoEnded = false
         videoSeeking = false
+        setVideoVisible(false)
         if let tmp = videoTempURL {
             try? FileManager.default.removeItem(at: tmp)
             videoTempURL = nil
@@ -1094,7 +1107,7 @@ final class GameScene: SKScene {
             healthBackground?.alpha = 1
             currentBgAlpha = 1 - cachedDim
             backgroundNode?.alpha = currentBgAlpha
-            if videoStarted && !videoEnded { videoNode?.alpha = currentBgAlpha }
+            if videoShowing { videoNode?.alpha = currentBgAlpha }
         }
         guard breakIndex < map.breaks.count else { return }
         let b = map.breaks[breakIndex]
@@ -1114,7 +1127,7 @@ final class GameScene: SKScene {
         level = max(0, min(1, level))
         currentBgAlpha = base + (bright - base) * level
         backgroundNode?.alpha = currentBgAlpha
-        if videoStarted && !videoEnded { videoNode?.alpha = currentBgAlpha }
+        if videoShowing { videoNode?.alpha = currentBgAlpha }
 
         if length > 2000, !breakIconShown, now >= b.start + length / 2 {
             breakIconShown = true
