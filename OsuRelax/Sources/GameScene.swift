@@ -77,6 +77,253 @@ private final class SpriteNumberRow: SKNode {
 }
 
 /// Gameplay. Relax (on by default) hits circles for you when the cursor is on them; without it you tap.
+/// Unified gameplay music player:
+/// - Uses AVAudioPlayer for standard pitch-preserving playback (NM / DT / HT / CS).
+/// - Uses AVAudioEngine + AVAudioUnitVarispeed when Nightcore (NC) is active so speed and pitch scale together.
+private final class SongTrackPlayer {
+    private let avPlayer: AVAudioPlayer?
+    private let engine: AVAudioEngine?
+    private let playerNode: AVAudioPlayerNode?
+    private let varispeed: AVAudioUnitVarispeed?
+    private let audioFile: AVAudioFile?
+    private let sampleRate: Double
+    private let totalFrames: AVAudioFramePosition
+
+    private var startFrame: AVAudioFramePosition = 0
+    private var pausedFrame: AVAudioFramePosition = 0
+    private var nodePlaying = false
+    private var hasScheduled = false
+    private var scheduleToken = 0
+    private var configObserver: NSObjectProtocol?
+
+    init?(url: URL, nightcorePitch: Bool) {
+        if nightcorePitch, let file = try? AVAudioFile(forReading: url), file.length > 0 {
+            let eng = AVAudioEngine()
+            let node = AVAudioPlayerNode()
+            let speedUnit = AVAudioUnitVarispeed()
+            let fmt = file.processingFormat
+
+            eng.attach(node)
+            eng.attach(speedUnit)
+            eng.connect(node, to: speedUnit, format: fmt)
+            eng.connect(speedUnit, to: eng.mainMixerNode, format: fmt)
+            eng.prepare()
+
+            self.avPlayer = nil
+            self.engine = eng
+            self.playerNode = node
+            self.varispeed = speedUnit
+            self.audioFile = file
+            self.sampleRate = max(1.0, fmt.sampleRate)
+            self.totalFrames = file.length
+
+            self.configObserver = NotificationCenter.default.addObserver(
+                forName: .AVAudioEngineConfigurationChange,
+                object: eng,
+                queue: .main
+            ) { [weak self] _ in
+                self?.handleEngineConfigChange()
+            }
+        } else {
+            guard let p = try? AVAudioPlayer(contentsOf: url) else { return nil }
+            p.enableRate = true
+            self.avPlayer = p
+            self.engine = nil
+            self.playerNode = nil
+            self.varispeed = nil
+            self.audioFile = nil
+            self.sampleRate = 44100.0
+            self.totalFrames = 0
+        }
+    }
+
+    deinit {
+        if let configObserver {
+            NotificationCenter.default.removeObserver(configObserver)
+        }
+        stop()
+    }
+
+    var rate: Float {
+        get {
+            if let avPlayer { return avPlayer.rate }
+            return varispeed?.rate ?? 1.0
+        }
+        set {
+            let clamped = max(0.25, min(4.0, newValue))
+            if let avPlayer {
+                avPlayer.rate = clamped
+            } else {
+                varispeed?.rate = clamped
+            }
+        }
+    }
+
+    var volume: Float {
+        get {
+            if let avPlayer { return avPlayer.volume }
+            return playerNode?.volume ?? 1.0
+        }
+        set {
+            if let avPlayer {
+                avPlayer.volume = newValue
+            } else {
+                playerNode?.volume = newValue
+            }
+        }
+    }
+
+    var isPlaying: Bool {
+        if let avPlayer { return avPlayer.isPlaying }
+        return nodePlaying
+    }
+
+    var currentTime: Double {
+        get {
+            if let avPlayer { return avPlayer.currentTime }
+            if nodePlaying, let node = playerNode,
+               let nodeTime = node.lastRenderTime, nodeTime.isSampleTimeValid,
+               let pTime = node.playerTime(forNodeTime: nodeTime), pTime.sampleTime >= 0 {
+                let frame = min(totalFrames, startFrame + pTime.sampleTime)
+                pausedFrame = frame
+                return Double(frame) / sampleRate
+            }
+            return Double(pausedFrame) / sampleRate
+        }
+        set {
+            if let avPlayer {
+                avPlayer.currentTime = newValue
+                return
+            }
+            let targetFrame = AVAudioFramePosition(max(0.0, (newValue * sampleRate).rounded()))
+            if targetFrame >= totalFrames {
+                scheduleToken &+= 1
+                playerNode?.stop()
+                hasScheduled = false
+                pausedFrame = totalFrames
+                nodePlaying = false
+                return
+            }
+            let wasPlaying = nodePlaying
+            scheduleToken &+= 1
+            playerNode?.stop()
+            playerNode?.reset()
+            hasScheduled = false
+            pausedFrame = targetFrame
+            scheduleFrom(frame: targetFrame)
+            if wasPlaying {
+                if let engine, !engine.isRunning {
+                    try? engine.start()
+                }
+                playerNode?.play()
+                nodePlaying = true
+            }
+        }
+    }
+
+    func prepareToPlay() {
+        if let avPlayer {
+            avPlayer.prepareToPlay()
+            return
+        }
+        guard let engine else { return }
+        if !engine.isRunning {
+            try? engine.start()
+        }
+        if !hasScheduled {
+            scheduleFrom(frame: pausedFrame)
+        }
+    }
+
+    func play() {
+        if let avPlayer {
+            avPlayer.play()
+            return
+        }
+        guard let engine, let playerNode else { return }
+        if pausedFrame >= totalFrames {
+            nodePlaying = false
+            return
+        }
+        if !engine.isRunning {
+            do {
+                try engine.start()
+            } catch {
+                nodePlaying = false
+                return
+            }
+        }
+        if !hasScheduled {
+            scheduleFrom(frame: pausedFrame)
+        }
+        playerNode.play()
+        nodePlaying = true
+    }
+
+    func pause() {
+        if let avPlayer {
+            avPlayer.pause()
+            return
+        }
+        _ = currentTime
+        nodePlaying = false
+        playerNode?.pause()
+        engine?.pause()
+    }
+
+    func stop() {
+        if let avPlayer {
+            avPlayer.stop()
+            return
+        }
+        scheduleToken &+= 1
+        nodePlaying = false
+        hasScheduled = false
+        playerNode?.stop()
+        engine?.stop()
+    }
+
+    private func scheduleFrom(frame: AVAudioFramePosition) {
+        guard let playerNode, let audioFile, frame < totalFrames else { return }
+        let remaining = AVAudioFrameCount(totalFrames - frame)
+        startFrame = frame
+        pausedFrame = frame
+        hasScheduled = true
+        scheduleToken &+= 1
+        let token = scheduleToken
+
+        playerNode.scheduleSegment(
+            audioFile,
+            startingFrame: frame,
+            frameCount: remaining,
+            at: nil,
+            completionCallbackType: .dataPlayedBack
+        ) { [weak self] _ in
+            DispatchQueue.main.async {
+                guard let self, self.scheduleToken == token, self.nodePlaying else { return }
+                self.nodePlaying = false
+                self.hasScheduled = false
+                self.pausedFrame = self.totalFrames
+            }
+        }
+    }
+
+    private func handleEngineConfigChange() {
+        let wasPlaying = nodePlaying
+        hasScheduled = false
+        guard let engine, let playerNode else { return }
+        if wasPlaying {
+            do {
+                try engine.start()
+                scheduleFrom(frame: pausedFrame)
+                playerNode.play()
+            } catch {
+                nodePlaying = false
+            }
+        }
+    }
+}
+
 final class GameScene: SKScene {
     private enum State { case loading, playing, paused, failing, failed, finished }
 
@@ -95,7 +342,7 @@ final class GameScene: SKScene {
     private var state = State.loading
 
     // Timing
-    private var player: AVAudioPlayer?
+    private var player: SongTrackPlayer?
     private var startHost: CFTimeInterval = 0
     private var leadIn: Double = 1500
     private var audioStarted = false
@@ -379,19 +626,18 @@ final class GameScene: SKScene {
     @MainActor
     private func begin(audioURL: URL?) async {
         guard state == .loading else { return }
-        guard let audioURL, let p = try? AVAudioPlayer(contentsOf: audioURL) else {
+        guard let audioURL, let p = SongTrackPlayer(url: audioURL, nightcorePitch: mods.has(.nightCore)) else {
             loadingLabel.text = L10n.t("无法播放此歌曲音频。\n点击屏幕返回。", "This song's audio could not be played.\nTap to go back.")
             loadingLabel.numberOfLines = 0
             loadingLabel.preferredMaxLayoutWidth = size.width * 0.8
             state = .finished
             return
         }
-        p.enableRate = true
         let initialMusicVol = Settings.shared.musicVolume * mods.mutedVolume(at: 0)
         p.volume = initialMusicVol
         lastMutedVolume = mods.mutedVolume(at: 0)
-        p.prepareToPlay()
         p.rate = Float(activeRate)
+        p.prepareToPlay()
         player = p
 
         // Precompute combo start timestamps for ModFreezeFrame.
