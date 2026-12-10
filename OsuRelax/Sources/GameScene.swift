@@ -107,8 +107,10 @@ final class GameScene: SKScene {
 
     // Objects
     private var nextObject = 0
+    private var nextPrebake = 0
     private var spawnZ: CGFloat = 580
     private var active: [ObjectNode] = []
+    private let sliderPrebaker = SliderPrebaker()
     private var sliderBreaks = 0
     private var autoIndex = 0
     private var lastCursor = CGPoint.zero
@@ -439,6 +441,7 @@ final class GameScene: SKScene {
         let setOffset = Double(Library.sets.first { $0.folder == map.folder.lastPathComponent }?.offset ?? 0)
         latency = AVAudioSession.sharedInstance().outputLatency * 1000 + cfg.offset + setOffset
         leadIn = max(1500, diff.preempt - (map.objects.first?.time ?? 0) + 500)
+        prebakeUpcomingSliders(now: -leadIn)
         startHost = CACurrentMediaTime()
         fpsClock = startHost
         state = .playing
@@ -481,6 +484,7 @@ final class GameScene: SKScene {
 
     override func willMove(from view: SKView) {
         player?.stop()
+        sliderPrebaker.cancelAll()
         cleanupBackgroundVideo()
         Sounds.shared.stopLoop()
         NotificationCenter.default.removeObserver(self)
@@ -912,6 +916,7 @@ final class GameScene: SKScene {
         lastNow = now
 
         spawn(now)
+        prebakeUpcomingSliders(now: now)
         updateFollowPoints(now)
         updateComboBurst()
         processBreaks(now)
@@ -995,15 +1000,59 @@ final class GameScene: SKScene {
         let res = objectResources
         while nextObject < map.objects.count, map.objects[nextObject].time - preempt <= now {
             let object = map.objects[nextObject]
+            let prebaked = object.isSlider ? sliderPrebaker.take(index: nextObject) : nil
             let node = ObjectNode(object: object, color: palette[object.comboColor % paletteCount],
                                   scale: objectScale, preempt: preempt, hiddenMod: hidden,
                                   firstObject: nextObject == 0, cfg: cfg, fieldHeight: size.height,
-                                  convert: converter(for: object), resources: res)
+                                  convert: converter(for: object), resources: res,
+                                  prebakedBody: prebaked)
             node.zPosition = allocateObjectZ()
             node.alpha = 0
             addChild(node)
             active.append(node)
             nextObject += 1
+        }
+    }
+
+    /// Pre-bakes full slider textures on a background thread ~2.5s before sliders appear on screen.
+    private func prebakeUpcomingSliders(now: Double) {
+        guard let res = objectResources else { return }
+        if nextPrebake < nextObject {
+            nextPrebake = nextObject
+            sliderPrebaker.pruneBefore(nextObject)
+        }
+        let horizon = now + diff.preempt + 2500
+        let maxIndex = min(map.objects.count, nextObject + 14)
+        let palette = comboPalette
+        let paletteCount = max(1, palette.count)
+        let borderSize = 122 * objectScale
+        let trackSize = 110 * objectScale
+        let borderCG = res.sliderBorder.withAlphaComponent(1.0).cgColor
+        let overrideTrackCG = res.sliderTrackOverride?.withAlphaComponent(0.68).cgColor
+
+        while nextPrebake < maxIndex, map.objects[nextPrebake].time <= horizon {
+            let idx = nextPrebake
+            nextPrebake += 1
+            let obj = map.objects[idx]
+            guard case let .slider(path, _, _, _) = obj.kind else { continue }
+            let trackCG: CGColor
+            if let overrideTrackCG {
+                trackCG = overrideTrackCG
+            } else {
+                var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+                palette[obj.comboColor % paletteCount].getRed(&r, green: &g, blue: &b, alpha: &a)
+                trackCG = UIColor(red: r * 0.35 + 0.04, green: g * 0.35 + 0.04, blue: b * 0.35 + 0.04, alpha: 0.68).cgColor
+            }
+            sliderPrebaker.schedule(
+                index: idx,
+                rawPoints: path.points,
+                convert: converter(for: obj),
+                borderSize: borderSize,
+                trackSize: trackSize,
+                borderColor: borderCG,
+                trackColor: trackCG,
+                renderScale: res.sliderRenderScale
+            )
         }
     }
 
@@ -1764,7 +1813,9 @@ final class GameScene: SKScene {
         let first = map.objects.first?.time ?? 0
         player?.currentTime = max(0, first - 2500 + latency) / 1000
         lastAudio = -1
-        updateBackgroundVideo(now: songTime(), forceSeek: true)
+        let skippedNow = songTime()
+        prebakeUpcomingSliders(now: skippedNow)
+        updateBackgroundVideo(now: skippedNow, forceSeek: true)
         skipButton?.removeFromParent()
         skipButton = nil
     }

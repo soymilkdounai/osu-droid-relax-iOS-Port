@@ -87,6 +87,91 @@ struct ObjectResources {
     }
 }
 
+struct SliderPrebakedBody {
+    let image: CGImage
+    let rect: CGRect
+    let polyline: [CGPoint]
+}
+
+/// Lookahead background baker for full slider body textures so long/complex sliders never hitch the main thread.
+final class SliderPrebaker {
+    private let lock = NSLock()
+    private var cache: [Int: SliderPrebakedBody] = [:]
+    private var inFlight: Set<Int> = []
+    private var cancelled = false
+    private let queue = DispatchQueue(label: "osurelax.slider.prebake", qos: .utility)
+
+    func schedule(index: Int, rawPoints: [CGPoint], convert: @escaping (CGPoint) -> CGPoint,
+                  borderSize: CGFloat, trackSize: CGFloat,
+                  borderColor: CGColor, trackColor: CGColor,
+                  renderScale: CGFloat) {
+        lock.lock()
+        if cancelled || cache[index] != nil || inFlight.contains(index) {
+            lock.unlock()
+            return
+        }
+        inFlight.insert(index)
+        lock.unlock()
+
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let stop = self.cancelled
+            self.lock.unlock()
+            if stop { return }
+
+            let screenPoints = rawPoints.map(convert)
+            let polyline = ObjectNode.simplifyPolyline(screenPoints, borderSize: borderSize)
+            let rendered = ObjectNode.renderSliderImage(
+                points: polyline,
+                borderSize: borderSize,
+                trackSize: trackSize,
+                borderColor: borderColor,
+                trackColor: trackColor,
+                targetScale: min(1.5, renderScale),
+                maxPixelSide: 896,
+                flatness: 1.0
+            )
+
+            self.lock.lock()
+            self.inFlight.remove(index)
+            if !self.cancelled, let rendered {
+                self.cache[index] = SliderPrebakedBody(
+                    image: rendered.image,
+                    rect: rendered.rect,
+                    polyline: polyline
+                )
+            }
+            self.lock.unlock()
+        }
+    }
+
+    func take(index: Int) -> SliderPrebakedBody? {
+        lock.lock()
+        let result = cache.removeValue(forKey: index)
+        lock.unlock()
+        return result
+    }
+
+    func pruneBefore(_ index: Int) {
+        lock.lock()
+        if !cache.isEmpty {
+            for k in cache.keys where k < index {
+                cache.removeValue(forKey: k)
+            }
+        }
+        lock.unlock()
+    }
+
+    func cancelAll() {
+        lock.lock()
+        cancelled = true
+        cache.removeAll()
+        inFlight.removeAll()
+        lock.unlock()
+    }
+}
+
 /// Visuals and per-object state for one hit object.
 final class ObjectNode: SKNode {
     let object: HitObject
@@ -125,12 +210,21 @@ final class ObjectNode: SKNode {
     private var sliderTotalLength: CGFloat = 0
     private var sliderBorderSize: CGFloat = 0
     private var sliderTrackSize: CGFloat = 0
-    private var sliderBorderColor: UIColor = .white
-    private var sliderTrackColor: UIColor = .black
+    private var sliderBorderCGColor: CGColor = UIColor.white.cgColor
+    private var sliderTrackCGColor: CGColor = UIColor.black.cgColor
     private var sliderFullTexture: SKTexture?
     private var sliderFullRect: CGRect = .zero
+    private var isComplexSlider = false
     private var drawnRange: (Double, Double) = (-1, -1)
     private var lastSnakeUpdate: Double = -1e9
+    private var snakeRenderInFlight = false
+    private var fullRenderInFlight = false
+    private var pendingSnakeRange: (Double, Double)?
+    private var snakeGeneration = 0
+    private var isFinished = false
+
+    private static let rgbColorSpace = CGColorSpaceCreateDeviceRGB()
+    private static let snakeQueue = DispatchQueue(label: "osurelax.slider.snake", qos: .userInteractive)
     private var ball: SKSpriteNode?
     private var follow: SKSpriteNode?
     private var tickNodes: [Int: SKSpriteNode] = [:]
@@ -174,7 +268,7 @@ final class ObjectNode: SKNode {
 
     init(object: HitObject, color: UIColor, scale: CGFloat, preempt: Double, hiddenMod: Bool, firstObject: Bool,
          cfg: GameSettings, fieldHeight: CGFloat, convert: @escaping (CGPoint) -> CGPoint,
-         resources: ObjectResources? = nil) {
+         resources: ObjectResources? = nil, prebakedBody: SliderPrebakedBody? = nil) {
         let res = resources ?? ObjectResources.build(cfg: cfg)
         self.object = object
         self.scale = scale
@@ -205,13 +299,24 @@ final class ObjectNode: SKNode {
         if case let .slider(path, spans, spanDuration, tickInterval) = object.kind {
             self.path = path
             self.spans = spans
-            let rawPolyline = path.points.map(convert)
-            self.sliderPolyline = Self.cleanPolyline(rawPolyline)
             self.sliderBorderSize = 122 * scale
             self.sliderTrackSize = 110 * scale
-            self.sliderBorderColor = res.sliderBorder
-            self.sliderTrackColor = (res.sliderTrackOverride ?? darkened(color, 0.35)).withAlphaComponent(0.68)
+            self.sliderBorderCGColor = res.sliderBorder.withAlphaComponent(1.0).cgColor
+            self.sliderTrackCGColor = (res.sliderTrackOverride ?? darkened(color, 0.35)).withAlphaComponent(0.68).cgColor
+
+            if let prebakedBody {
+                self.sliderPolyline = prebakedBody.polyline
+                let tex = SKTexture(cgImage: prebakedBody.image)
+                tex.filteringMode = .linear
+                self.sliderFullTexture = tex
+                self.sliderFullRect = prebakedBody.rect
+            } else {
+                let rawPolyline = path.points.map(convert)
+                self.sliderPolyline = Self.simplifyPolyline(rawPolyline, borderSize: sliderBorderSize)
+            }
             computeArcLengths()
+            let boundsDim = Self.polylineMaxBoundsDim(sliderPolyline, borderSize: sliderBorderSize)
+            self.isComplexSlider = sliderPolyline.count > 36 || sliderTotalLength > 520 || boundsDim > 480
 
             let sprite = SKSpriteNode()
             sprite.zPosition = 0
@@ -222,9 +327,19 @@ final class ObjectNode: SKNode {
             if snakeIn {
                 sprite.isHidden = true
                 drawnRange = (-1, -1)
+                if sliderFullTexture == nil {
+                    requestFullSliderBodyAsync(applyWhenReady: false)
+                }
             } else {
-                applyFullSliderBody()
                 drawnRange = (0, 1)
+                if sliderFullTexture != nil {
+                    applyFullSliderBody()
+                } else if !isComplexSlider {
+                    applyFullSliderBodySync()
+                } else {
+                    sprite.isHidden = true
+                    requestFullSliderBodyAsync(applyWhenReady: true)
+                }
             }
 
             buildEvents(path: path, spans: spans, spanDuration: spanDuration, tickInterval: tickInterval,
@@ -375,19 +490,86 @@ final class ObjectNode: SKNode {
 
     // MARK: slider vector rendering
 
-    private static func cleanPolyline(_ raw: [CGPoint]) -> [CGPoint] {
+    /// Deduplicates micro-segments and runs iterative Ramer-Douglas-Peucker simplification so dense Bézier
+    /// or Aspire sawtooth sliders use far fewer CoreGraphics stroke vertices without altering their silhouette.
+    static func simplifyPolyline(_ raw: [CGPoint], borderSize: CGFloat) -> [CGPoint] {
         guard let first = raw.first else { return [] }
-        var out: [CGPoint] = [first]
-        out.reserveCapacity(raw.count)
+        var dedup: [CGPoint] = [first]
+        dedup.reserveCapacity(raw.count)
         for p in raw.dropFirst() {
-            if let last = out.last, hypot(p.x - last.x, p.y - last.y) >= 0.5 {
-                out.append(p)
+            if let last = dedup.last, hypot(p.x - last.x, p.y - last.y) >= 1.0 {
+                dedup.append(p)
             }
         }
-        if let end = raw.last, let last = out.last, hypot(end.x - last.x, end.y - last.y) > 0.01 {
-            out.append(end)
+        if let end = raw.last, let last = dedup.last, hypot(end.x - last.x, end.y - last.y) > 0.05 {
+            dedup.append(end)
         }
+        guard dedup.count > 4 else { return dedup }
+
+        let eps1 = max(1.2, borderSize * 0.012)
+        var simplified = rdpSimplify(dedup, epsilon: eps1)
+        if simplified.count > 100 {
+            let eps2 = max(2.2, borderSize * 0.022)
+            simplified = rdpSimplify(simplified, epsilon: eps2)
+        }
+        return simplified
+    }
+
+    private static func rdpSimplify(_ pts: [CGPoint], epsilon: CGFloat) -> [CGPoint] {
+        let n = pts.count
+        guard n > 2 else { return pts }
+        let eps2 = epsilon * epsilon
+        var keep = [Bool](repeating: false, count: n)
+        keep[0] = true
+        keep[n - 1] = true
+        var stack: [(Int, Int)] = [(0, n - 1)]
+        stack.reserveCapacity(64)
+
+        while let (s, e) = stack.popLast() {
+            if e <= s + 1 { continue }
+            let a = pts[s], b = pts[e]
+            let dx = b.x - a.x, dy = b.y - a.y
+            let len2 = dx * dx + dy * dy
+            var maxD2: CGFloat = -1
+            var maxIdx = -1
+            for i in (s + 1)..<e {
+                let p = pts[i]
+                let d2: CGFloat
+                if len2 < 1e-6 {
+                    let rx = p.x - a.x, ry = p.y - a.y
+                    d2 = rx * rx + ry * ry
+                } else {
+                    let t = max(0, min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2))
+                    let rx = p.x - (a.x + t * dx), ry = p.y - (a.y + t * dy)
+                    d2 = rx * rx + ry * ry
+                }
+                if d2 > maxD2 {
+                    maxD2 = d2
+                    maxIdx = i
+                }
+            }
+            if maxD2 > eps2, maxIdx > s, maxIdx < e {
+                keep[maxIdx] = true
+                stack.append((s, maxIdx))
+                stack.append((maxIdx, e))
+            }
+        }
+        var out: [CGPoint] = []
+        out.reserveCapacity(n)
+        for i in 0..<n where keep[i] { out.append(pts[i]) }
         return out
+    }
+
+    private static func polylineMaxBoundsDim(_ pts: [CGPoint], borderSize: CGFloat) -> CGFloat {
+        guard let first = pts.first else { return 0 }
+        var minX = first.x, maxX = first.x, minY = first.y, maxY = first.y
+        for p in pts.dropFirst() {
+            if p.x < minX { minX = p.x }
+            if p.x > maxX { maxX = p.x }
+            if p.y < minY { minY = p.y }
+            if p.y > maxY { maxY = p.y }
+        }
+        return max(maxX - minX, maxY - minY) + borderSize
     }
 
     private func computeArcLengths() {
@@ -453,9 +635,11 @@ final class ObjectNode: SKNode {
         return CGPoint(x: a.x + (b.x - a.x) * ratio, y: a.y + (b.y - a.y) * ratio)
     }
 
-    private static func renderSliderTexture(points: [CGPoint], borderSize: CGFloat, trackSize: CGFloat,
-                                            borderColor: UIColor, trackColor: UIColor,
-                                            targetScale: CGFloat, maxPixelSide: CGFloat) -> (SKTexture, CGRect)? {
+    /// Thread-safe CoreGraphics rasterizer returning a CGImage + world-space rect.
+    static func renderSliderImage(points: [CGPoint], borderSize: CGFloat, trackSize: CGFloat,
+                                  borderColor: CGColor, trackColor: CGColor,
+                                  targetScale: CGFloat, maxPixelSide: CGFloat,
+                                  flatness: CGFloat) -> (image: CGImage, rect: CGRect)? {
         guard let first = points.first else { return nil }
         var minX = first.x, maxX = first.x, minY = first.y, maxY = first.y
         for p in points.dropFirst() {
@@ -484,13 +668,14 @@ final class ObjectNode: SKNode {
             height: pixelH,
             bitsPerComponent: 8,
             bytesPerRow: 0,
-            space: CGColorSpaceCreateDeviceRGB(),
+            space: rgbColorSpace,
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else { return nil }
 
         ctx.setShouldAntialias(true)
         ctx.setAllowsAntialiasing(true)
-        ctx.interpolationQuality = .medium
+        ctx.setFlatness(flatness)
+        ctx.interpolationQuality = .none
         ctx.scaleBy(x: CGFloat(pixelW) / rect.width, y: CGFloat(pixelH) / rect.height)
         ctx.translateBy(x: -rect.minX, y: -rect.minY)
 
@@ -510,7 +695,7 @@ final class ObjectNode: SKNode {
         // 1. Crisp opaque slider border (matches osu!stable)
         ctx.setBlendMode(.normal)
         ctx.addPath(cgPath)
-        ctx.setStrokeColor(borderColor.withAlphaComponent(1.0).cgColor)
+        ctx.setStrokeColor(borderColor)
         ctx.setLineWidth(borderSize)
         ctx.strokePath()
 
@@ -518,31 +703,44 @@ final class ObjectNode: SKNode {
         //    so underlying notes & sliders remain clearly visible through the slider body like osu!stable).
         ctx.setBlendMode(.copy)
         ctx.addPath(cgPath)
-        ctx.setStrokeColor(trackColor.cgColor)
+        ctx.setStrokeColor(trackColor)
         ctx.setLineWidth(trackSize)
         ctx.strokePath()
 
         guard let cgImage = ctx.makeImage() else { return nil }
-        let tex = SKTexture(cgImage: cgImage)
-        tex.filteringMode = .linear
-        return (tex, rect)
+        return (cgImage, rect)
     }
 
     private func applyFullSliderBody() {
         guard let sprite = bodySprite else { return }
-        if sliderFullTexture == nil {
-            if let rendered = Self.renderSliderTexture(
-                points: sliderPolyline,
-                borderSize: sliderBorderSize,
-                trackSize: sliderTrackSize,
-                borderColor: sliderBorderColor,
-                trackColor: sliderTrackColor,
-                targetScale: sliderRenderScale,
-                maxPixelSide: 1024
-            ) {
-                sliderFullTexture = rendered.0
-                sliderFullRect = rendered.1
-            }
+        if let tex = sliderFullTexture {
+            sprite.texture = tex
+            sprite.size = sliderFullRect.size
+            sprite.position = CGPoint(x: sliderFullRect.midX, y: sliderFullRect.midY)
+            sprite.isHidden = false
+            return
+        }
+        // Keep any existing snaked frame visible while full-res finishes off the main thread.
+        requestFullSliderBodyAsync(applyWhenReady: true)
+    }
+
+    private func applyFullSliderBodySync() {
+        guard let sprite = bodySprite else { return }
+        if sliderFullTexture == nil,
+           let rendered = Self.renderSliderImage(
+               points: sliderPolyline,
+               borderSize: sliderBorderSize,
+               trackSize: sliderTrackSize,
+               borderColor: sliderBorderCGColor,
+               trackColor: sliderTrackCGColor,
+               targetScale: min(1.5, sliderRenderScale),
+               maxPixelSide: 896,
+               flatness: 1.0
+           ) {
+            let tex = SKTexture(cgImage: rendered.image)
+            tex.filteringMode = .linear
+            sliderFullTexture = tex
+            sliderFullRect = rendered.rect
         }
         guard let tex = sliderFullTexture else {
             sprite.isHidden = true
@@ -554,25 +752,96 @@ final class ObjectNode: SKNode {
         sprite.isHidden = false
     }
 
-    private func applySnakedSliderBody(from: Double, to: Double) {
-        guard let sprite = bodySprite else { return }
-        let sliced = slicePolyline(from: from, to: to)
-        guard let rendered = Self.renderSliderTexture(
-            points: sliced,
-            borderSize: sliderBorderSize,
-            trackSize: sliderTrackSize,
-            borderColor: sliderBorderColor,
-            trackColor: sliderTrackColor,
-            targetScale: min(1.25, sliderRenderScale),
-            maxPixelSide: 512
-        ) else {
-            sprite.isHidden = true
+    private func requestFullSliderBodyAsync(applyWhenReady: Bool) {
+        if sliderFullTexture != nil || fullRenderInFlight || isFinished { return }
+        fullRenderInFlight = true
+        let pts = sliderPolyline
+        let borderSize = sliderBorderSize
+        let trackSize = sliderTrackSize
+        let borderCG = sliderBorderCGColor
+        let trackCG = sliderTrackCGColor
+        let targetScale = min(1.5, sliderRenderScale)
+
+        Self.snakeQueue.async { [weak self] in
+            let rendered = Self.renderSliderImage(
+                points: pts,
+                borderSize: borderSize,
+                trackSize: trackSize,
+                borderColor: borderCG,
+                trackColor: trackCG,
+                targetScale: targetScale,
+                maxPixelSide: 896,
+                flatness: 1.0
+            )
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.fullRenderInFlight = false
+                guard !self.isFinished, let rendered else { return }
+                let tex = SKTexture(cgImage: rendered.image)
+                tex.filteringMode = .linear
+                self.sliderFullTexture = tex
+                self.sliderFullRect = rendered.rect
+                if applyWhenReady || (self.drawnRange.0 == 0 && self.drawnRange.1 == 1) {
+                    if let sprite = self.bodySprite {
+                        sprite.texture = tex
+                        sprite.size = rendered.rect.size
+                        sprite.position = CGPoint(x: rendered.rect.midX, y: rendered.rect.midY)
+                        sprite.isHidden = false
+                    }
+                }
+            }
+        }
+    }
+
+    /// Renders snaked slider frames on a background queue with latest-frame coalescing so the main thread never stalls.
+    private func requestSnakedSliderBody(from: Double, to: Double) {
+        if isFinished { return }
+        if snakeRenderInFlight {
+            pendingSnakeRange = (from, to)
             return
         }
-        sprite.texture = rendered.0
-        sprite.size = rendered.1.size
-        sprite.position = CGPoint(x: rendered.1.midX, y: rendered.1.midY)
-        sprite.isHidden = false
+        snakeRenderInFlight = true
+        let gen = snakeGeneration
+        let sliced = slicePolyline(from: from, to: to)
+        let borderSize = sliderBorderSize
+        let trackSize = sliderTrackSize
+        let borderCG = sliderBorderCGColor
+        let trackCG = sliderTrackCGColor
+        let complex = isComplexSlider
+        let targetScale = min(complex ? 0.75 : 1.0, sliderRenderScale)
+        let maxPixelSide: CGFloat = complex ? 256 : 384
+        let flatness: CGFloat = complex ? 2.0 : 1.35
+
+        Self.snakeQueue.async { [weak self] in
+            let rendered = Self.renderSliderImage(
+                points: sliced,
+                borderSize: borderSize,
+                trackSize: trackSize,
+                borderColor: borderCG,
+                trackColor: trackCG,
+                targetScale: targetScale,
+                maxPixelSide: maxPixelSide,
+                flatness: flatness
+            )
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.snakeRenderInFlight = false
+                if !self.isFinished, self.snakeGeneration == gen, let rendered, let sprite = self.bodySprite {
+                    let tex = SKTexture(cgImage: rendered.image)
+                    tex.filteringMode = .linear
+                    sprite.texture = tex
+                    sprite.size = rendered.rect.size
+                    sprite.position = CGPoint(x: rendered.rect.midX, y: rendered.rect.midY)
+                    sprite.isHidden = false
+                }
+                if let pending = self.pendingSnakeRange {
+                    self.pendingSnakeRange = nil
+                    if !self.isFinished, self.snakeGeneration == gen {
+                        self.requestSnakedSliderBody(from: pending.0, to: pending.1)
+                    }
+                }
+            }
+        }
     }
 
     // MARK: per-frame
@@ -626,15 +895,19 @@ final class ObjectNode: SKNode {
                 if from <= 0.002 && to >= 0.998 {
                     if drawnRange.0 != 0 || drawnRange.1 != 1 {
                         drawnRange = (0, 1)
+                        pendingSnakeRange = nil
+                        snakeGeneration &+= 1
                         applyFullSliderBody()
                     }
                 } else if newAlpha > 0.01 {
+                    let minDelta = isComplexSlider ? 0.025 : 0.015
+                    let minInterval = isComplexSlider ? 33.0 : 20.0
                     let firstDraw = drawnRange.0 < 0
-                    let deltaChanged = abs(from - drawnRange.0) > 0.015 || abs(to - drawnRange.1) > 0.015
-                    if firstDraw || (deltaChanged && (now - lastSnakeUpdate >= 20)) {
+                    let deltaChanged = abs(from - drawnRange.0) > minDelta || abs(to - drawnRange.1) > minDelta
+                    if firstDraw || (deltaChanged && (now - lastSnakeUpdate >= minInterval)) {
                         drawnRange = (from, to)
                         lastSnakeUpdate = now
-                        applySnakedSliderBody(from: from, to: to)
+                        requestSnakedSliderBody(from: from, to: to)
                     }
                 }
             }
@@ -704,6 +977,9 @@ final class ObjectNode: SKNode {
 
     /// Plays the exit animation, then removes the node.
     func finish(hit: Bool) {
+        isFinished = true
+        pendingSnakeRange = nil
+        snakeGeneration &+= 1
         followVisible = false
         if object.kind.isCircleOnly {
             approach.isHidden = true
