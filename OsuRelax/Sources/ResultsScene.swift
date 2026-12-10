@@ -177,6 +177,8 @@ final class ResultsScene: SKScene {
     }
 
     override func willMove(from view: SKView) {
+        // The applause / fail sample is long; without this it keeps playing over song select or the next play.
+        Sounds.shared.stop(["applause", "failsound"])
         Assets.beatmapFolder = nil
         Sounds.shared.beatmapFolder = nil
     }

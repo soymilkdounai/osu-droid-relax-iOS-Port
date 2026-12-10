@@ -97,6 +97,16 @@ final class GameScene: SKScene {
         super.init(size: size)
         scaleMode = .aspectFit
         input.palmRejection = cfg.palmRejection
+        configureEdgeKeys()
+    }
+
+    /// Without Relax the strips beside the 4:3 playfield work as two keys. On wide screens that is the whole margin;
+    /// on screens close to 4:3 the strips never get thinner than 12% of the width.
+    private func configureEdgeKeys() {
+        guard !mods.relaxLike else { return }
+        let margin = (size.width - 512 * fieldScale) / 2
+        input.sceneWidth = size.width
+        input.keyZoneWidth = max(margin, size.width * 0.12)
     }
 
     required init?(coder: NSCoder) { fatalError("not used") }
@@ -191,6 +201,8 @@ final class GameScene: SKScene {
     override func willMove(from view: SKView) {
         player?.stop()
         Sounds.shared.stopLoop()
+        // The fail sample keeps playing after Retry / Back unless it is cut here.
+        Sounds.shared.stop(["failsound"])
         NotificationCenter.default.removeObserver(self)
         Assets.beatmapFolder = nil
         Sounds.shared.beatmapFolder = nil
@@ -570,7 +582,11 @@ final class GameScene: SKScene {
     }
 
     private func downPositions(_ virtual: CGPoint?) -> [CGPoint] {
-        virtual.map { [$0] } ?? input.all.filter(\.isDown).map(\.position)
+        if let virtual { return [virtual] }
+        let down = input.all.filter(\.isDown).map(\.position)
+        // An edge key held with no finger on the screen still follows sliders at the last aim position.
+        if down.isEmpty, input.keyHeld, let aim = input.aimPosition { return [aim] }
+        return down
     }
 
     private func isOver(_ p: CGPoint, radius: CGFloat, positions: [CGPoint]) -> Bool {
@@ -756,17 +772,22 @@ final class GameScene: SKScene {
             if mods.has(.auto) {
                 delta = 0.5
             } else {
-                for (id, c) in input.cursors where c.isDown {
-                    let angle = atan2(c.position.y - center.y, c.position.x - center.x)
-                    if let last = node.lastAngle[id] {
-                        var d = angle - last
-                        if d > .pi { d -= 2 * .pi }
-                        if d < -.pi { d += 2 * .pi }
-                        delta += d
+                // With edge keys (Relax off) a spinner needs both: a finger circling the center and a key held.
+                let spinning = input.keyZoneWidth == 0 || input.keyHeld
+                if spinning {
+                    for (id, c) in input.cursors where c.isDown {
+                        let angle = atan2(c.position.y - center.y, c.position.x - center.x)
+                        if let last = node.lastAngle[id] {
+                            var d = angle - last
+                            if d > .pi { d -= 2 * .pi }
+                            if d < -.pi { d += 2 * .pi }
+                            delta += d
+                        }
+                        node.lastAngle[id] = angle
                     }
-                    node.lastAngle[id] = angle
                 }
-                if !input.anyDown { node.lastAngle.removeAll() }
+                // Forget old angles when the key or finger lets go, so pressing again does not jump.
+                if !spinning || !input.anyDown { node.lastAngle.removeAll() }
             }
             node.spin += abs(delta)
             let rotations = node.spin / (2 * .pi)

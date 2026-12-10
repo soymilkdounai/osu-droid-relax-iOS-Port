@@ -47,6 +47,16 @@ final class Sounds {
         player.play()
     }
 
+    /// Cuts off long one-shot samples (fail sound, applause) that would otherwise keep playing after a scene is left.
+    func stop(_ names: [String]) {
+        for name in names {
+            for player in pools[name] ?? [] where player.isPlaying {
+                player.stop()
+                player.currentTime = 0
+            }
+        }
+    }
+
     func startLoop(_ name: String, volume: Float = 1) {
         if loopName == name, loop?.isPlaying == true { return }
         stopLoop()
