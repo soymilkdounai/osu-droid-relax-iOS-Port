@@ -1,11 +1,18 @@
 import Foundation
 
-/// Port of DroidHitWindow.kt (milliseconds).
+/// Port of DroidHitWindow.kt and PreciseDroidHitWindow.kt (milliseconds).
 struct HitWindow {
     let od: Double
-    var great: Double { 75 + 5 * (5 - od) }
-    var ok: Double { 150 + 10 * (5 - od) }
-    var meh: Double { 250 + 10 * (5 - od) }
+    let precise: Bool
+
+    init(od: Double, precise: Bool = false) {
+        self.od = od
+        self.precise = precise
+    }
+
+    var great: Double { precise ? max(10, 55 + 6 * (5 - od)) : max(10, 75 + 5 * (5 - od)) }
+    var ok: Double { precise ? max(20, 120 + 8 * (5 - od)) : max(20, 150 + 10 * (5 - od)) }
+    var meh: Double { precise ? max(30, 180 + 10 * (5 - od)) : max(30, 250 + 10 * (5 - od)) }
 
     func result(for offset: Double) -> Int {
         let e = abs(offset)
@@ -19,19 +26,29 @@ func droidScale(cs: Float) -> Float {
     return max(0.001, (1 - 0.7 * (standardCS - 5) / 5) / 2 * 1.00041)
 }
 
-/// Score, combo and accuracy, following StatisticV2.java (score v1).
+/// Score, combo and accuracy, supporting Score V1 (StatisticV2.java) and Score V2 (1,000,000 cap).
 struct Score {
     let difficultyMultiplier: Float
     let modMultiplier: Float
+    let scoreV2: Bool
+    private let v2MaxCombo: Double
+    private var v2ComboAccum = 0.0
+    private var v2BonusTotal = 0
+
     private(set) var total = 0
     private(set) var combo = 0
     private(set) var maxCombo = 0
     private(set) var n300 = 0, n100 = 0, n50 = 0, misses = 0
 
-    init(difficulty: Difficulty, mods: Mods) {
+    init(difficulty: Difficulty, mods: Mods, maxCombo: Int = 1,
+         baseDifficulty: (cs: Float, ar: Float, od: Float, hp: Float)? = nil) {
         difficultyMultiplier = 1 + min(difficulty.od, 10) / 10 + min(difficulty.hp, 10) / 10
             + (min(difficulty.cs, 17.62) - 3) / 4
-        modMultiplier = Float(mods.multiplier)
+        modMultiplier = Float(mods.scoreMultiplier(baseDifficulty: baseDifficulty))
+        scoreV2 = mods.has(.scoreV2)
+        let mc = max(1, maxCombo)
+        // Sum of 1..mc used for Score V2 combo portion weighting.
+        v2MaxCombo = Double(mc * (mc + 1)) / 2.0
     }
 
     var notesJudged: Int { n300 + n100 + n50 + misses }
@@ -62,19 +79,40 @@ struct Score {
         default:
             misses += 1
             if addsCombo { breakCombo() }
+            if scoreV2 { recomputeV2() }
             return
         }
-        add(result, scaled: true)
-        if addsCombo { increment() }
+        if !scoreV2 {
+            add(result, scaled: true)
+        }
+        if addsCombo {
+            increment()
+            if scoreV2 {
+                let weight = result == 300 ? 1.0 : result == 100 ? (1.0 / 3.0) : (1.0 / 6.0)
+                v2ComboAccum += Double(combo) * weight
+            }
+        }
+        if scoreV2 { recomputeV2() }
     }
 
     /// Slider head, tick and repeat points (flat value, adds combo).
     mutating func sliderPoint(_ value: Int) {
-        add(value, scaled: false)
+        if !scoreV2 { add(value, scaled: false) }
         increment()
+        if scoreV2 {
+            v2ComboAccum += Double(combo)
+            recomputeV2()
+        }
     }
 
-    mutating func bonus(_ value: Int) { total += value }
+    mutating func bonus(_ value: Int) {
+        if scoreV2 {
+            v2BonusTotal += value
+            recomputeV2()
+        } else {
+            total += value
+        }
+    }
 
     mutating func breakCombo() { combo = 0 }
 
@@ -87,21 +125,38 @@ struct Score {
         let bonus = scaled ? Int(Float(value * combo) * difficultyMultiplier * modMultiplier / 25) : 0
         if value + bonus > 0 { total += value + bonus }
     }
+
+    private mutating func recomputeV2() {
+        let comboPortion = 700_000.0 * min(1.0, v2ComboAccum / max(1.0, v2MaxCombo))
+        let accPortion = 300_000.0 * pow(accuracy, 10.0) * min(1.0, Double(notesJudged) / max(1.0, sqrt(v2MaxCombo)))
+        let raw = (comboPortion + accPortion) * Double(modMultiplier) + Double(v2BonusTotal)
+        total = max(0, Int(raw.rounded()))
+    }
 }
 
-/// Health bar: drains while playing, refills on hits.
+/// Health bar: drains while playing, refills on hits. Easy mod grants 2 extra lives (3 lives total).
 struct Health {
     var value = 1.0
+    private(set) var extraLives: Int
     private let drainPerSecond: Double
     private let missLoss: Double
 
-    init(hp: Float) {
+    init(hp: Float, extraLives: Int = 0) {
+        self.extraLives = max(0, extraLives)
         drainPerSecond = 0.010 + 0.003 * Double(hp)
         missLoss = 0.04 + 0.008 * Double(hp)
     }
 
     mutating func drain(ms: Double) { value = max(0, value - drainPerSecond * ms / 1000) }
     mutating func add(_ amount: Double) { value = min(1, max(0, value + amount)) }
+
+    /// Consumes an Easy-mod extra life and refills health if available.
+    mutating func tryRevive() -> Bool {
+        guard extraLives > 0 else { return false }
+        extraLives -= 1
+        value = 1.0
+        return true
+    }
 
     mutating func judge(_ result: Int) {
         switch result {

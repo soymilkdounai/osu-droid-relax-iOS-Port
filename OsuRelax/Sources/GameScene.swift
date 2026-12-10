@@ -212,6 +212,19 @@ final class GameScene: SKScene {
     private var lastVideoSyncHost: CFTimeInterval = 0
     private var haptics: UIImpactFeedbackGenerator?
 
+    // Expanded osu!droid mods runtime state
+    private var activeRate: Double = 1.0
+    private var lastRateUpdateHost: CFTimeInterval = 0
+    private var mapFirstTime: Double = 0
+    private var mapLastTime: Double = 1000
+    private var comboStartTimes: [Double] = []
+    private var flashlightNode: SKSpriteNode?
+    private var flashlightPos: CGPoint = .zero
+    private var flashlightLastHost: CFTimeInterval = 0
+    private var lastFlashlightScale: CGFloat = -1
+    private var lastMetronomeBeat = Int.min
+    private var lastMutedVolume: Float = -1
+
     private struct FollowPair {
         let from: CGPoint, to: CGPoint, start: Double, duration: Double, count: Int
         var dots: [SKSpriteNode] = []
@@ -234,15 +247,28 @@ final class GameScene: SKScene {
 
     init(size: CGSize, map: Beatmap, mods: Mods, replay: ReplayData? = nil,
          replayFile: String? = nil, returnToMenu: Bool = false) {
-        self.map = map
-        self.mods = mods
+        var resolvedMods = mods
+        let effectiveMap: Beatmap
+        if resolvedMods.has(.random) {
+            let seed = resolvedMods.settings.randomSeed ?? Int.random(in: 1...999_999)
+            resolvedMods.settings.randomSeed = seed
+            effectiveMap = map.applyingRandomMod(seed: seed, angleSharpness: resolvedMods.settings.randomAngleSharpness)
+        } else {
+            effectiveMap = map
+        }
+        self.map = effectiveMap
+        self.mods = resolvedMods
         self.replay = replay
         self.replayFile = replayFile
         self.returnToMenuAfterReplay = returnToMenu
-        diff = Difficulty(map: map, mods: mods)
-        hitWindow = HitWindow(od: Double(diff.od))
-        score = Score(difficulty: diff, mods: mods)
-        health = Health(hp: diff.hp)
+        self.mapFirstTime = effectiveMap.objects.first?.time ?? 0
+        self.mapLastTime = max(self.mapFirstTime + 1, effectiveMap.objects.last?.endTime ?? 1000)
+        self.activeRate = resolvedMods.rate(at: self.mapFirstTime, firstTime: self.mapFirstTime, lastTime: self.mapLastTime)
+        diff = Difficulty(map: effectiveMap, mods: resolvedMods)
+        hitWindow = HitWindow(od: Double(diff.od), precise: resolvedMods.has(.precise))
+        score = Score(difficulty: diff, mods: resolvedMods, maxCombo: effectiveMap.maxCombo,
+                      baseDifficulty: (effectiveMap.cs, effectiveMap.ar, effectiveMap.od, effectiveMap.hp))
+        health = Health(hp: diff.hp, extraLives: resolvedMods.has(.easy) ? 2 : 0)
         super.init(size: size)
         scaleMode = .aspectFit
         input.palmRejection = cfg.palmRejection
@@ -361,10 +387,28 @@ final class GameScene: SKScene {
             return
         }
         p.enableRate = true
-        p.volume = Settings.shared.musicVolume
+        let initialMusicVol = Settings.shared.musicVolume * mods.mutedVolume(at: 0)
+        p.volume = initialMusicVol
+        lastMutedVolume = mods.mutedVolume(at: 0)
         p.prepareToPlay()
-        p.rate = Float(mods.rate)
+        p.rate = Float(activeRate)
         player = p
+
+        // Precompute combo start timestamps for ModFreezeFrame.
+        if mods.has(.freezeFrame) {
+            var starts: [Double] = []
+            starts.reserveCapacity(map.objects.count)
+            var currentStart = map.objects.first?.time ?? 0
+            for obj in map.objects {
+                if obj.comboNumber == 1 && !obj.isSpinner { currentStart = obj.time }
+                starts.append(currentStart)
+            }
+            comboStartTimes = starts
+        }
+
+        if mods.has(.flashlight) {
+            setupFlashlight()
+        }
 
         // Pre-resolve shared textures and sprite specs before gameplay starts.
         objectResources = ObjectResources.build(cfg: cfg)
@@ -673,7 +717,7 @@ final class GameScene: SKScene {
             return
         }
         videoEnded = false
-        let desiredRate = Float(mods.rate)
+        let desiredRate = Float(activeRate)
         let host = CACurrentMediaTime()
         if !videoStarted || forceSeek {
             videoStarted = true
@@ -687,7 +731,7 @@ final class GameScene: SKScene {
                     self.videoSeeking = false
                     guard self.state == .playing, self.videoStarted, !self.videoEnded else { return }
                     self.videoNode?.play()
-                    self.videoPlayer?.playImmediately(atRate: Float(self.mods.rate))
+                    self.videoPlayer?.playImmediately(atRate: Float(self.activeRate))
                     self.setVideoVisible(true)
                 }
             }
@@ -711,7 +755,7 @@ final class GameScene: SKScene {
                             guard let self else { return }
                             self.videoSeeking = false
                             guard self.state == .playing, self.videoStarted, !self.videoEnded else { return }
-                            self.videoPlayer?.playImmediately(atRate: Float(self.mods.rate))
+                            self.videoPlayer?.playImmediately(atRate: Float(self.activeRate))
                         }
                     }
                 } else if abs(vp.rate - desiredRate) > 0.01 {
@@ -867,19 +911,31 @@ final class GameScene: SKScene {
 
     // MARK: coordinates
 
+    private var flipsHorizontally: Bool {
+        mods.has(.mirror) && (mods.settings.mirrorAxis == .horizontal || mods.settings.mirrorAxis == .both)
+    }
+
+    private var flipsVertically: Bool {
+        mods.has(.hardRock) || (mods.has(.mirror) && (mods.settings.mirrorAxis == .vertical || mods.settings.mirrorAxis == .both))
+    }
+
     private func toScreen(_ p: CGPoint) -> CGPoint {
-        let y = mods.has(.hardRock) ? 384 - p.y : p.y
-        return CGPoint(x: size.width / 2 + (p.x - 256) * fieldScale, y: size.height / 2 - (y - 192) * fieldScale)
+        let x = flipsHorizontally ? 512 - p.x : p.x
+        let y = flipsVertically ? 384 - p.y : p.y
+        return CGPoint(x: size.width / 2 + (x - 256) * fieldScale, y: size.height / 2 - (y - 192) * fieldScale)
     }
 
     private func converter(for object: HitObject) -> (CGPoint) -> CGPoint {
         let offset = CGFloat(object.stackHeight) * -6.4 * stackScale
-        let hardRock = mods.has(.hardRock)
+        let flipX = flipsHorizontally
+        let flipY = flipsVertically
         let fScale = fieldScale
         let halfW = size.width / 2, halfH = size.height / 2
         return { p in
-            let px = p.x + offset
-            let py = hardRock ? 384 - (p.y + offset) : (p.y + offset)
+            let sx = p.x + offset
+            let sy = p.y + offset
+            let px = flipX ? 512 - sx : sx
+            let py = flipY ? 384 - sy : sy
             return CGPoint(x: halfW + (px - 256) * fScale, y: halfH - (py - 192) * fScale)
         }
     }
@@ -891,11 +947,11 @@ final class GameScene: SKScene {
         if audioStarted, let p = player {
             let audio = p.currentTime * 1000
             if audio != lastAudio { lastAudio = audio; lastHost = host }
-            var estimate = lastAudio + (host - lastHost) * 1000 * mods.rate
+            var estimate = lastAudio + (host - lastHost) * 1000 * activeRate
             if abs(estimate - audio) > 40 { estimate = audio }
             return estimate - latency
         }
-        return (host - startHost) * 1000 * mods.rate - leadIn - latency
+        return (host - startHost) * 1000 * activeRate - leadIn - latency
     }
 
     // MARK: frame
@@ -917,7 +973,7 @@ final class GameScene: SKScene {
 
     private func play() {
         guard let player else { return }
-        if !audioStarted, (CACurrentMediaTime() - startHost) * 1000 * mods.rate >= leadIn {
+        if !audioStarted, (CACurrentMediaTime() - startHost) * 1000 * activeRate >= leadIn {
             player.play()
             audioStarted = true
         }
@@ -929,6 +985,8 @@ final class GameScene: SKScene {
         let dt = lastNow < -9000 ? 0 : max(0, now - lastNow)
         lastNow = now
 
+        updateTimeRamp(now)
+        updateMutedAudio(now)
         spawn(now)
         prebakeUpcomingSliders(now: now)
         updateFollowPoints(now)
@@ -963,7 +1021,7 @@ final class GameScene: SKScene {
             downs = dPos
             activeDownCursors = dCursors
         } else {
-            let virtual = mods.has(.auto) ? autoCursor(now) : nil
+            let virtual = mods.usesAutoCursor ? autoCursor(now) : nil
             let taps = input.consumeTaps()
             if !mods.has(.auto) {
                 for tap in taps {
@@ -976,7 +1034,12 @@ final class GameScene: SKScene {
 
             // Snapshot cursor positions once per frame instead of allocating per active object.
             positions = cursorPositions(virtual)
-            downs = downPositions(virtual)
+            // For Autopilot, cursor moves automatically but only counts as "down" for sliders when player holds a finger.
+            if mods.has(.autopilot), let v = virtual {
+                downs = input.all.contains(where: \.isDown) ? [v] : []
+            } else {
+                downs = downPositions(virtual)
+            }
             activeDownCursors = input.cursors.compactMap { $0.value.isDown ? ($0.key, $0.value.position) : nil }
         }
 
@@ -995,9 +1058,17 @@ final class GameScene: SKScene {
             }
         }
         updateSlideSound()
-        updateCursors(downs)
+        updateCursors(mods.has(.autopilot) ? positions : downs)
+        updateFlashlight(target: positions.first ?? downs.first)
         refreshHUD()
-        if fails() { startFail(); return }
+        if fails() {
+            if !mods.has(.suddenDeath), !mods.has(.perfect), health.tryRevive() {
+                triggerEasyReviveFeedback()
+            } else {
+                startFail()
+                return
+            }
+        }
         updateSkip(now)
 
         let first = map.objects.first?.time ?? 0
@@ -1006,17 +1077,41 @@ final class GameScene: SKScene {
         if nextObject == map.objects.count, active.isEmpty, now > last + 1000 { finishPlay() }
     }
 
-    private func spawn(_ now: Double) {
-        let preempt = diff.preempt
-        let hidden = mods.has(.hidden)
+    private func objectColor(for object: HitObject) -> UIColor {
+        if mods.has(.synesthesia) {
+            return ModSynesthesiaPalette.color(for: map.beatDivisor(at: object.time))
+        }
         let palette = comboPalette
-        let paletteCount = max(1, palette.count)
+        return palette[object.comboColor % max(1, palette.count)]
+    }
+
+    private func spawnPreempt(for index: Int, object: HitObject) -> Double {
+        let base = diff.preempt
+        if mods.has(.freezeFrame), !object.isSpinner, index < comboStartTimes.count {
+            return base + max(0, object.time - comboStartTimes[index])
+        }
+        return base
+    }
+
+    private func spawn(_ now: Double) {
+        let basePreempt = diff.preempt
+        let hidden = mods.has(.hidden)
+        let hdOnlyAC = mods.settings.hdOnlyFadeApproachCircles
+        let traceable = mods.has(.traceable)
+        let adScale: CGFloat = mods.has(.approachDifferent) ? CGFloat(mods.settings.adInitialScale) : 3.0
+        let adStyle: ApproachStyle = mods.has(.approachDifferent) ? mods.settings.adStyle : .linear
         let res = objectResources
-        while nextObject < map.objects.count, map.objects[nextObject].time - preempt <= now {
+
+        while nextObject < map.objects.count {
             let object = map.objects[nextObject]
-            let prebaked = object.isSlider ? sliderPrebaker.take(index: nextObject) : nil
-            let node = ObjectNode(object: object, color: palette[object.comboColor % paletteCount],
-                                  scale: objectScale, preempt: preempt, hiddenMod: hidden,
+            let objPreempt = spawnPreempt(for: nextObject, object: object)
+            guard object.time - objPreempt <= now else { break }
+
+            let prebaked = (object.isSlider && !traceable) ? sliderPrebaker.take(index: nextObject) : nil
+            let node = ObjectNode(object: object, color: objectColor(for: object),
+                                  scale: objectScale, preempt: objPreempt, basePreempt: basePreempt,
+                                  hiddenMod: hidden, hdOnlyFadeApproachCircles: hdOnlyAC,
+                                  traceableMod: traceable, approachInitialScale: adScale, approachStyle: adStyle,
                                   firstObject: nextObject == 0, cfg: cfg, fieldHeight: size.height,
                                   convert: converter(for: object), resources: res,
                                   prebakedBody: prebaked)
@@ -1030,7 +1125,7 @@ final class GameScene: SKScene {
 
     /// Pre-bakes and GPU-preloads full slider textures on an Efficiency-core queue ahead of screen arrival.
     private func prebakeUpcomingSliders(now: Double, maxSchedule: Int? = nil) {
-        guard let res = objectResources else { return }
+        guard let res = objectResources, !mods.has(.traceable) else { return }
         if nextPrebake < nextObject {
             nextPrebake = nextObject
             sliderPrebaker.pruneBefore(nextObject)
@@ -1039,8 +1134,6 @@ final class GameScene: SKScene {
         let maxIndex = min(map.objects.count, nextObject + memProfile.prebakeMaxLookaheadObjects)
         let limit = maxSchedule ?? memProfile.prebakeMaxPerFrame
         var scheduled = 0
-        let palette = comboPalette
-        let paletteCount = max(1, palette.count)
         let borderSize = 116 * objectScale
         let trackSize = 101 * objectScale
         let borderCG = res.sliderBorder.withAlphaComponent(1.0).cgColor
@@ -1059,7 +1152,7 @@ final class GameScene: SKScene {
                 trackCG = overrideTrackCG
             } else {
                 var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
-                palette[obj.comboColor % paletteCount].getRed(&r, green: &g, blue: &b, alpha: &a)
+                objectColor(for: obj).getRed(&r, green: &g, blue: &b, alpha: &a)
                 trackCG = UIColor(red: r * 0.35 + 0.04, green: g * 0.35 + 0.04, blue: b * 0.35 + 0.04, alpha: 0.68).cgColor
             }
             sliderPrebaker.schedule(
@@ -1100,6 +1193,129 @@ final class GameScene: SKScene {
         let z = spawnZ
         spawnZ -= 2
         return z
+    }
+
+    // MARK: expanded mods (TimeRamp, Muted, Flashlight, Easy revive)
+
+    private func updateTimeRamp(_ now: Double) {
+        guard mods.isTimeRampActive else { return }
+        let host = CACurrentMediaTime()
+        guard host - lastRateUpdateHost >= 0.04 else { return }
+        lastRateUpdateHost = host
+        let nextRate = mods.rate(at: now, firstTime: mapFirstTime, lastTime: mapLastTime)
+        if abs(nextRate - activeRate) > 0.002 {
+            activeRate = nextRate
+            if audioStarted { player?.rate = Float(nextRate) }
+            if videoStarted && !videoSeeking { videoPlayer?.rate = Float(nextRate) }
+        }
+    }
+
+    private func updateMutedAudio(_ now: Double) {
+        guard mods.has(.muted) else { return }
+        let volFactor = mods.mutedVolume(at: score.combo)
+        if abs(volFactor - lastMutedVolume) > 0.005 {
+            lastMutedVolume = volFactor
+            player?.volume = Settings.shared.musicVolume * volFactor
+        }
+        if mods.settings.mutedEnableMetronome, audioStarted, !inBreak, now >= mapFirstTime - 1000 {
+            if let tp = map.timingPoint(at: now), tp.beatLength > 20 {
+                // Use the latest uninherited timing point for beat grid
+                var baseTP = tp
+                if !baseTP.uninherited {
+                    baseTP = map.timing.last { $0.uninherited && $0.time <= now + 2 } ?? baseTP
+                }
+                if baseTP.beatLength > 20 {
+                    let beatIndex = Int(floor((now - baseTP.time) / baseTP.beatLength))
+                    if beatIndex > lastMetronomeBeat {
+                        lastMetronomeBeat = beatIndex
+                        let isDownbeat = beatIndex % 4 == 0
+                        Sounds.shared.play(isDownbeat ? "normal-hitclap" : "normal-hitnormal",
+                                           volume: isDownbeat ? 0.55 : 0.35)
+                    }
+                }
+            }
+        }
+    }
+
+    private func setupFlashlight() {
+        let tex = Self.makeFlashlightTexture(side: 1024)
+        let dim = max(size.width, size.height) * 2.6
+        let node = SKSpriteNode(texture: tex, size: CGSize(width: dim, height: dim))
+        node.position = CGPoint(x: size.width / 2, y: size.height / 2)
+        node.zPosition = 1400
+        node.alpha = 0.96
+        addChild(node)
+        flashlightNode = node
+        flashlightPos = node.position
+        flashlightLastHost = CACurrentMediaTime()
+    }
+
+    private static func makeFlashlightTexture(side: Int) -> SKTexture {
+        let w = side, h = side
+        let cs = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            return SKTexture()
+        }
+        ctx.setFillColor(red: 0, green: 0, blue: 0, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        ctx.setBlendMode(.copy)
+        let colors = [
+            UIColor(red: 0, green: 0, blue: 0, alpha: 0).cgColor,
+            UIColor(red: 0, green: 0, blue: 0, alpha: 0.08).cgColor,
+            UIColor(red: 0, green: 0, blue: 0, alpha: 0.72).cgColor,
+            UIColor(red: 0, green: 0, blue: 0, alpha: 1.0).cgColor
+        ] as CFArray
+        let locs: [CGFloat] = [0.0, 0.42, 0.72, 1.0]
+        if let grad = CGGradient(colorsSpace: cs, colors: colors, locations: locs) {
+            let center = CGPoint(x: CGFloat(w) / 2, y: CGFloat(h) / 2)
+            let radius = CGFloat(w) * 0.145
+            ctx.drawRadialGradient(grad, startCenter: center, startRadius: 0,
+                                   endCenter: center, endRadius: radius, options: [.drawsAfterEndLocation])
+        }
+        guard let img = ctx.makeImage() else { return SKTexture() }
+        let tex = SKTexture(cgImage: img)
+        tex.filteringMode = .linear
+        return tex
+    }
+
+    private func updateFlashlight(target: CGPoint?) {
+        guard let fl = flashlightNode else { return }
+        let host = CACurrentMediaTime()
+        let dt = max(0, min(0.1, host - flashlightLastHost))
+        flashlightLastHost = host
+
+        if let target {
+            let delay = max(0.015, mods.settings.flFollowDelay)
+            let factor = CGFloat(1.0 - exp(-dt / delay))
+            flashlightPos.x += (target.x - flashlightPos.x) * factor
+            flashlightPos.y += (target.y - flashlightPos.y) * factor
+        }
+        fl.position = flashlightPos
+
+        let comboFactor: CGFloat
+        if mods.settings.flComboBasedSize {
+            comboFactor = score.combo >= 200 ? 0.65 : score.combo >= 100 ? 0.80 : 1.0
+        } else {
+            comboFactor = 1.0
+        }
+        let targetScale = CGFloat(mods.settings.flSizeMultiplier) * comboFactor * (inBreak ? 1.55 : 1.0)
+        if lastFlashlightScale < 0 {
+            lastFlashlightScale = targetScale
+        } else {
+            lastFlashlightScale += (targetScale - lastFlashlightScale) * CGFloat(min(1.0, dt * 8.0))
+        }
+        fl.setScale(lastFlashlightScale)
+        fl.alpha = inBreak ? 0.55 : 0.98
+    }
+
+    private func triggerEasyReviveFeedback() {
+        Sounds.shared.play("sectionpass")
+        let flash = SKSpriteNode(color: UIColor(red: 0.45, green: 0.95, blue: 0.55, alpha: 0.28), size: size)
+        flash.position = CGPoint(x: size.width / 2, y: size.height / 2)
+        flash.zPosition = 1480
+        addChild(flash)
+        flash.run(.sequence([.fadeOut(withDuration: 0.35), .removeFromParent()]))
     }
 
     // MARK: follow points
@@ -1473,9 +1689,10 @@ final class GameScene: SKScene {
 
     private func manualTap(_ p: CGPoint, now: Double) {
         let r2 = radius * radius
+        let autopilot = mods.has(.autopilot)
         for node in active where !node.object.isSpinner && !node.headJudged {
             let dx = node.headPosition.x - p.x, dy = node.headPosition.y - p.y
-            if dx * dx + dy * dy <= r2 {
+            if autopilot || (dx * dx + dy * dy <= r2) {
                 let offset = now - node.object.time
                 guard abs(offset) <= hitWindow.meh else { return }
                 node.pendingResult = hitWindow.result(for: offset)
@@ -1557,7 +1774,8 @@ final class GameScene: SKScene {
                         score.sliderPoint(e.value)
                         health.sliderPoint(hit: true, value: e.value)
                         if e.kind == .tick {
-                            Sounds.shared.play(sliderSound("slidertick", object), volume: 1)
+                            let tickMute: Float = (mods.has(.muted) && mods.settings.mutedAffectsHitSounds) ? mods.mutedVolume(at: score.combo) : 1.0
+                            if tickMute > 0.005 { Sounds.shared.play(sliderSound("slidertick", object), volume: tickMute) }
                         } else if e.kind == .repeatPoint {
                             playHit(object, edge: e.edge)
                         } else {
@@ -1596,7 +1814,7 @@ final class GameScene: SKScene {
             let rate = spinsPerSecond()
             let needed = max(1, CGFloat(seconds * rate).rounded(.down))
             var delta: CGFloat = 0
-            if mods.has(.auto) {
+            if mods.has(.auto) || (mods.has(.autopilot) && !activeDownCursors.isEmpty) {
                 delta = 0.5
             } else {
                 for (id, pos) in activeDownCursors {
@@ -1760,7 +1978,10 @@ final class GameScene: SKScene {
         if normal == 0 { normal = map.defaultSampleSet }
         var addition = object.additionBank
         if addition == 0 { addition = normal }
-        let volume = object.sampleVolume > 0 ? object.sampleVolume : (tp?.volume ?? 1)
+        let rawVol = object.sampleVolume > 0 ? object.sampleVolume : (tp?.volume ?? 1)
+        let muteMult: Float = (mods.has(.muted) && mods.settings.mutedAffectsHitSounds) ? mods.mutedVolume(at: score.combo) : 1.0
+        let volume = rawVol * muteMult
+        if volume <= 0.005 { return }
         let index = object.sampleIndex > 0 ? object.sampleIndex : (tp?.sampleIndex ?? 0)
         let sound = edge < object.edgeSounds.count ? object.edgeSounds[edge] : object.hitSound
 
@@ -1776,8 +1997,9 @@ final class GameScene: SKScene {
     }
 
     private func updateSlideSound() {
-        if let node = active.first(where: { $0.tracking }) {
-            Sounds.shared.startLoop(sliderSound("sliderslide", node.object), volume: 0.8)
+        let muteMult: Float = (mods.has(.muted) && mods.settings.mutedAffectsHitSounds) ? mods.mutedVolume(at: score.combo) : 1.0
+        if muteMult > 0.01, let node = active.first(where: { $0.tracking }) {
+            Sounds.shared.startLoop(sliderSound("sliderslide", node.object), volume: 0.8 * muteMult)
         } else {
             Sounds.shared.stopLoop()
         }
@@ -1871,7 +2093,7 @@ final class GameScene: SKScene {
 
     private func failAnimation() {
         let t = CACurrentMediaTime() - failStart
-        let slowed = Float(max(0.3, mods.rate * (1 - t / 1.4)))
+        let slowed = Float(max(0.3, activeRate * (1 - t / 1.4)))
         player?.rate = slowed
         if videoStarted { videoPlayer?.rate = slowed }
         player?.volume = Settings.shared.musicVolume * Float(max(0, 1 - t / 1.8))
@@ -1946,7 +2168,7 @@ final class GameScene: SKScene {
         player?.stop()
         videoPlayer?.pause()
         Sounds.shared.stopLoop()
-        let hiddenLike = mods.has(.hidden)
+        let hiddenLike = mods.has(.hidden) || mods.has(.flashlight) || mods.has(.traceable)
         let akatsuki = Profile.performance(
             map: map, mods: mods,
             n300: score.n300, n100: score.n100, n50: score.n50,

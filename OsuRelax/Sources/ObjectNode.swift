@@ -682,8 +682,13 @@ private final class MetalSliderRenderer {
 final class ObjectNode: SKNode {
     let object: HitObject
     let preempt: Double
+    let basePreempt: Double
     let scale: CGFloat
     let hiddenMod: Bool
+    let hdOnlyFadeApproachCircles: Bool
+    let traceableMod: Bool
+    let approachInitialScale: CGFloat
+    let approachStyle: ApproachStyle
     let cfg: GameSettings
     let convert: (CGPoint) -> CGPoint
 
@@ -777,14 +782,23 @@ final class ObjectNode: SKNode {
         .hide()
     ])
 
-    init(object: HitObject, color: UIColor, scale: CGFloat, preempt: Double, hiddenMod: Bool, firstObject: Bool,
-         cfg: GameSettings, fieldHeight: CGFloat, convert: @escaping (CGPoint) -> CGPoint,
+    init(object: HitObject, color: UIColor, scale: CGFloat, preempt: Double, basePreempt: Double? = nil,
+         hiddenMod: Bool, hdOnlyFadeApproachCircles: Bool = false, traceableMod: Bool = false,
+         approachInitialScale: CGFloat = 3.0, approachStyle: ApproachStyle = .linear,
+         firstObject: Bool, cfg: GameSettings, fieldHeight: CGFloat,
+         convert: @escaping (CGPoint) -> CGPoint,
          resources: ObjectResources? = nil, prebakedBody: SliderPrebakedBody? = nil) {
         let res = resources ?? ObjectResources.build(cfg: cfg)
+        let effectiveBasePreempt = basePreempt ?? preempt
         self.object = object
         self.scale = scale
         self.preempt = preempt
+        self.basePreempt = effectiveBasePreempt
         self.hiddenMod = hiddenMod
+        self.hdOnlyFadeApproachCircles = hdOnlyFadeApproachCircles
+        self.traceableMod = traceableMod
+        self.approachInitialScale = approachInitialScale
+        self.approachStyle = approachStyle
         self.cfg = cfg
         self.convert = convert
         self.snakeIn = res.snakeIn
@@ -792,7 +806,7 @@ final class ObjectNode: SKNode {
         self.followAnim = res.followAnim
         self.sliderRenderScale = res.sliderRenderScale
         self.memProfile = res.memoryProfile
-        self.fadeInDuration = hiddenMod ? preempt * 0.4 : min(400, preempt * 0.66)
+        self.fadeInDuration = hiddenMod ? effectiveBasePreempt * 0.4 : min(400, effectiveBasePreempt * 0.66)
         let qIdx = Self.nextSnakeQueueIndex % Self.snakeQueues.count
         Self.nextSnakeQueueIndex &+= 1
         self.renderQueue = Self.snakeQueues[qIdx]
@@ -836,9 +850,13 @@ final class ObjectNode: SKNode {
             sprite.zPosition = 0
             body.addChild(sprite)
             self.bodySprite = sprite
+            body.isHidden = traceableMod
             addChild(body)
 
-            if snakeIn {
+            if traceableMod {
+                sprite.isHidden = true
+                drawnRange = (0, 1)
+            } else if snakeIn {
                 sprite.isHidden = true
                 drawnRange = (-1, -1)
                 if sliderFullTexture == nil {
@@ -882,6 +900,7 @@ final class ObjectNode: SKNode {
         // osu!stable layering: keep each object's head directly above its own slider body
         // (strictly chronological across objects, with generous 2.0 object z-step and translucent slider tracks).
         head.zPosition = 0.8
+        head.isHidden = traceableMod
         addChild(head)
 
         approach.color = color
@@ -889,8 +908,8 @@ final class ObjectNode: SKNode {
         approach.position = head.position
         // Dedicated approach circle z-band (650..1130) strictly above all hit objects & sliders (100..582).
         approach.zPosition = 550
-        approach.setScale(scale * 3)
-        approach.isHidden = hideApproach
+        approach.setScale(scale * approachInitialScale)
+        approach.isHidden = hideApproach || (preempt > effectiveBasePreempt + 1)
         addChild(approach)
     }
 
@@ -982,6 +1001,7 @@ final class ObjectNode: SKNode {
                 let overlay = SKSpriteNode(texture: res.sliderEndOverlay.0, size: res.sliderEndOverlay.1)
                 overlay.zPosition = 0.1
                 endCircle.addChild(overlay)
+                endCircle.isHidden = traceableMod
                 addChild(endCircle)
             }
         }
@@ -1429,8 +1449,8 @@ final class ObjectNode: SKNode {
             lastAlpha = newAlpha
         }
 
-        if hiddenMod, !object.isSpinner {
-            let fadeOut = preempt * 0.3
+        if hiddenMod, !hdOnlyFadeApproachCircles, !object.isSpinner {
+            let fadeOut = basePreempt * 0.3
             let factor = CGFloat(t < fadeInDuration ? 1 : max(0, 1 - (t - fadeInDuration) / fadeOut))
             if abs(factor - lastHeadAlpha) > 0.002 {
                 head.alpha = factor
@@ -1443,8 +1463,14 @@ final class ObjectNode: SKNode {
             if untilHit < 0 {
                 approach.isHidden = true
                 approachActive = false
+            } else if untilHit > basePreempt {
+                if !approach.isHidden { approach.isHidden = true }
             } else {
-                let newScale = scale * (1 + 2 * CGFloat(untilHit / preempt))
+                if approach.isHidden { approach.isHidden = false }
+                let progress = 1.0 - untilHit / max(1.0, basePreempt)
+                let eased = approachStyle.evaluate(progress)
+                let mult = approachInitialScale + (1.0 - approachInitialScale) * CGFloat(eased)
+                let newScale = max(0.05, scale * mult)
                 if abs(newScale - lastApproachScale) > 0.001 {
                     approach.setScale(newScale)
                     lastApproachScale = newScale
@@ -1452,7 +1478,7 @@ final class ObjectNode: SKNode {
             }
         }
 
-        if path != nil, bodySprite != nil {
+        if path != nil, bodySprite != nil, !traceableMod {
             if snakeIn || snakeOut {
                 var from = 0.0, to = 1.0
                 if snakeIn {
@@ -1486,7 +1512,7 @@ final class ObjectNode: SKNode {
                     }
                 }
             }
-            if hiddenMod, now > object.time {
+            if hiddenMod, !hdOnlyFadeApproachCircles, now > object.time {
                 let bAlpha = CGFloat(max(0, 1 - (now - object.time) / max(1, object.endTime - object.time)))
                 if abs(bAlpha - lastBodyAlpha) > 0.002 {
                     body.alpha = bAlpha

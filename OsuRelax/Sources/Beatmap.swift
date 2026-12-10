@@ -331,3 +331,190 @@ extension Beatmap {
         return map
     }
 }
+
+// MARK: - Mod Helpers (Synesthesia & Random)
+
+extension Beatmap {
+    /// Computes the nearest musical beat divisor (1, 2, 3, 4, 6, 8, 12, 16) at `time` ms for ModSynesthesia.
+    func beatDivisor(at time: Double) -> Int {
+        var uninherited: TimingPoint?
+        for tp in timing where tp.uninherited {
+            if tp.time <= time + 2 { uninherited = tp } else { break }
+        }
+        guard let tp = uninherited ?? timing.first(where: \.uninherited), tp.beatLength > 1 else {
+            return 1
+        }
+        let elapsed = time - tp.time
+        let beats = elapsed / tp.beatLength
+        let frac = beats - floor(beats)
+        let tol = 0.045
+        for div in [1, 2, 3, 4, 6, 8, 12, 16] {
+            let scaled = frac * Double(div)
+            if abs(scaled - scaled.rounded()) <= tol * Double(div) {
+                return div
+            }
+        }
+        return 0
+    }
+
+    /// Faithfully ports osu!droid's ModRandom repositioning with deterministic seeded PRNG,
+    /// Gaussian angular offsets, section flow direction changes, slider horizontal flips, and playfield clamping.
+    func applyingRandomMod(seed: Int, angleSharpness: Double) -> Beatmap {
+        var copy = self
+        guard !copy.objects.isEmpty else { return copy }
+
+        // Deterministic SplitMix64 PRNG so replays & repeated seeds reproduce identical layouts.
+        struct SeededRNG {
+            var state: UInt64
+            init(seed: Int) { self.state = UInt64(bitPattern: Int64(seed)) ^ 0x9E3779B97F4A7C15 }
+            mutating func nextUInt64() -> UInt64 {
+                state &+= 0x9E3779B97F4A7C15
+                var z = state
+                z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
+                z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
+                return z ^ (z >> 31)
+            }
+            mutating func nextDouble() -> Double {
+                Double(nextUInt64() >> 11) / Double(1 << 53)
+            }
+            mutating func nextGaussian(stdDev: Double) -> Double {
+                let u1 = max(1e-9, nextDouble())
+                let u2 = nextDouble()
+                return sqrt(-2.0 * log(u1)) * cos(2.0 * .pi * u2) * stdDev
+            }
+        }
+
+        var rng = SeededRNG(seed: seed)
+        let sharpness = max(1.0, min(10.0, angleSharpness))
+        let sharpnessNorm = sharpness / 10.0
+        let wideness = 1.0 - sharpnessNorm
+        let customMult = (15.0 - sharpness) / (15.0 - 7.0)
+        let customOffsetX = sharpnessNorm * 100.0 - 70.0
+        let customOffsetY = wideness * 0.25 - 0.075
+        let playfieldDiag = hypot(512.0, 384.0)
+
+        var sectionOffset = 0.0
+        var flowDirection = false
+        var prevNewEnd = CGPoint(x: 256, y: 192)
+        var prevAngle = 0.0
+        var prevOrigEnd = CGPoint(x: 256, y: 192)
+
+        for i in 0..<copy.objects.count {
+            var obj = copy.objects[i]
+            obj.stackHeight = 0
+            if obj.isSpinner {
+                copy.objects[i] = obj
+                continue
+            }
+
+            let origPos = obj.position
+            let origEnd = obj.endPosition
+            let dist = i == 0
+                ? rng.nextDouble() * 192.0
+                : hypot(Double(origPos.x - prevOrigEnd.x), Double(origPos.y - prevOrigEnd.y))
+
+            let isNewSection = i == 0
+                || (obj.comboNumber == 1 && rng.nextDouble() < 0.6)
+                || (beatDivisor(at: obj.time) == 1 && rng.nextDouble() < 0.4)
+            if isNewSection {
+                sectionOffset = rng.nextGaussian(stdDev: 0.0008 * customMult)
+                flowDirection.toggle()
+            }
+
+            // Randomly flip sliders horizontally around their start point
+            if case let .slider(path, spans, spanDuration, tickInterval) = obj.kind, rng.nextDouble() < 0.5 {
+                let sx = obj.position.x
+                let flipped = path.transformed { CGPoint(x: sx - ($0.x - sx), y: $0.y) }
+                obj.kind = .slider(path: flipped, spans: spans, spanDuration: spanDuration, tickInterval: tickInterval)
+            }
+
+            let relAngle: Double
+            if i == 0 {
+                relAngle = rng.nextDouble() * 2.0 * .pi - .pi
+            } else {
+                var flowChangeOffset = 0.0
+                let oneTimeOffset = rng.nextGaussian(stdDev: 0.002 * customMult)
+                if obj.comboNumber == 1 && rng.nextDouble() < 0.6 {
+                    flowChangeOffset = rng.nextGaussian(stdDev: 0.002 * customMult)
+                    flowDirection.toggle()
+                }
+                let totalOffset = (sectionOffset + oneTimeOffset) * dist + flowChangeOffset * (playfieldDiag - dist)
+                let baseAngle = (2.16 / (1.0 + 200.0 * exp(0.036 * (dist + customOffsetX * 2.0 - 310.0))) + 0.5)
+                    + totalOffset + customOffsetY
+                let r = Double.pi - baseAngle
+                relAngle = flowDirection ? -r : r
+            }
+
+            var targetAngle = prevAngle + relAngle
+            var nx = Double(prevNewEnd.x) + cos(targetAngle) * dist
+            var ny = Double(prevNewEnd.y) + sin(targetAngle) * dist
+
+            // Keep objects comfortably inside the 512x384 playfield (reflect inward if out of bounds)
+            let padX = 24.0, padY = 24.0
+            if nx < padX || nx > 512.0 - padX || ny < padY || ny > 384.0 - padY {
+                let toCenter = atan2(192.0 - Double(prevNewEnd.y), 256.0 - Double(prevNewEnd.x))
+                targetAngle = toCenter + rng.nextGaussian(stdDev: 0.45)
+                nx = min(512.0 - padX, max(padX, Double(prevNewEnd.x) + cos(targetAngle) * dist))
+                ny = min(384.0 - padY, max(padY, Double(prevNewEnd.y) + sin(targetAngle) * dist))
+            }
+
+            var newPos = CGPoint(x: nx, y: ny)
+            let dx = newPos.x - origPos.x
+            let dy = newPos.y - origPos.y
+
+            if case let .slider(path, spans, spanDuration, tickInterval) = obj.kind {
+                var moved = path.transformed { CGPoint(x: $0.x + dx, y: $0.y + dy) }
+                // Clamp entire slider bbox inside playfield so sliders never clip off-screen
+                var minX = moved.points[0].x, maxX = minX, minY = moved.points[0].y, maxY = minY
+                for p in moved.points.dropFirst() {
+                    if p.x < minX { minX = p.x }
+                    if p.x > maxX { maxX = p.x }
+                    if p.y < minY { minY = p.y }
+                    if p.y > maxY { maxY = p.y }
+                }
+                var shiftX: CGFloat = 0, shiftY: CGFloat = 0
+                if minX < 16 { shiftX = 16 - minX }
+                else if maxX > 496 { shiftX = 496 - maxX }
+                if minY < 16 { shiftY = 16 - minY }
+                else if maxY > 368 { shiftY = 368 - maxY }
+                if shiftX != 0 || shiftY != 0 {
+                    moved = moved.transformed { CGPoint(x: $0.x + shiftX, y: $0.y + shiftY) }
+                    newPos.x += shiftX
+                    newPos.y += shiftY
+                }
+                obj.kind = .slider(path: moved, spans: spans, spanDuration: spanDuration, tickInterval: tickInterval)
+            }
+
+            obj.position = newPos
+            copy.objects[i] = obj
+
+            prevAngle = targetAngle
+            prevNewEnd = obj.endPosition
+            prevOrigEnd = origEnd
+        }
+
+        copy.reapplyStacking()
+        return copy
+    }
+
+    private mutating func reapplyStacking() {
+        let preempt = Difficulty(map: self, mods: Mods()).preempt
+        let threshold = preempt * stackLeniency
+        guard objects.count > 1 else { return }
+        for i in stride(from: objects.count - 1, to: 0, by: -1) {
+            guard objects[i].stackHeight == 0, !objects[i].isSpinner else { continue }
+            var current = i
+            var n = i - 1
+            while n >= 0 {
+                if objects[n].isSpinner { n -= 1; continue }
+                if objects[current].time - objects[n].endTime > threshold { break }
+                let a = objects[n].endPosition, b = objects[current].position
+                if hypot(a.x - b.x, a.y - b.y) < 3 {
+                    objects[n].stackHeight = objects[current].stackHeight + 1
+                    current = n
+                }
+                n -= 1
+            }
+        }
+    }
+}
