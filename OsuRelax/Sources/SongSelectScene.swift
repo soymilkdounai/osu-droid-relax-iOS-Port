@@ -17,10 +17,16 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
     private var currentScores: [ScoreRecord] = []
     private var query = ""
 
-    // Layout
-    private var itemW: CGFloat { size.width * 0.60 }
-    private var itemH: CGFloat { itemW * 127 / 724 }
-    private var pitch: CGFloat { itemH * 0.94 }
+    // Layout (osu!lazer mobile-style right-side uniform card carousel)
+    private var uiK: CGFloat { size.width / 1280 }
+    private var setCardH: CGFloat { 92 * uiK }
+    private var diffCardH: CGFloat { 60 * uiK }
+    private var collapsedLeftX: CGFloat { size.width * 0.545 }
+    private var expandedSetLeftX: CGFloat { size.width * 0.518 }
+    private var diffLeftX: CGFloat { size.width * 0.562 }
+    private var selectedDiffLeftX: CGFloat { size.width * 0.514 }
+    private var cardWidth: CGFloat { size.width - selectedDiffLeftX + 36 * uiK }
+    private var rowCenters: [CGFloat] = []
     private var scroll: CGFloat = 0
     private var scrollTarget: CGFloat?
     private var velocity: CGFloat = 0
@@ -37,10 +43,11 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
     // Nodes
     private let list = SKNode()
     private var rowNodes: [Int: SKNode] = [:]
-    private var rowThumbs: [Int: (sprite: SKSpriteNode, path: String?)] = [:]
-    private var thumbCache: [String: SKTexture] = [:]
-    private var thumbLoading: Set<String> = []
-    private var fallbackThumbTexture: SKTexture?
+    private var rowBanners: [Int: (sprite: SKSpriteNode, path: String?)] = [:]
+    private var bannerCache: [String: SKTexture] = [:]
+    private var bannerLoading: Set<String> = []
+    private var fallbackBannerTexture: SKTexture?
+    private var bestMarkByMap: [String: String] = [:]
     private var background = SKSpriteNode()
     private var shownBackground: String?
     private let infoLabels = (0..<5).map { _ in SKLabelNode(fontNamed: "HelveticaNeue") }
@@ -97,13 +104,15 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
             // Several notifications can arrive for one download; rescan once shortly after the last.
             self?.removeAction(forKey: "rescan")
             self?.run(.sequence([.wait(forDuration: 0.6), .run {
-                self?.thumbCache.removeAll()
+                self?.bannerCache.removeAll()
                 Library.reload { self?.loaded() }
             }]), withKey: "rescan")
         }
         scoresObserver = NotificationCenter.default.addObserver(forName: .scoresChanged, object: nil, queue: .main) { [weak self] _ in
+            self?.refreshBestMarks()
             self?.updateScores(preserveScroll: true)
             self?.buildProfileCard()
+            self?.rebuildRows()
         }
         langObserver = NotificationCenter.default.addObserver(forName: .languageChanged, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
@@ -326,6 +335,7 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
         let music = MusicPlayer.shared
         let folder = music.set?.folder ?? UserDefaults.standard.string(forKey: "lastSet")
         music.restore()
+        refreshBestMarks()
         reload()
         buildProfileCard()
         if let folder, let set = Library.sets.first(where: { $0.folder == folder }) {
@@ -363,6 +373,30 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
         rebuildRows()
     }
 
+    private func refreshBestMarks() {
+        var marks: [String: String] = [:]
+        for record in ScoreStore.bestByPPPerMap() {
+            marks[record.map] = record.mark
+        }
+        bestMarkByMap = marks
+    }
+
+    private func rowHeight(for row: Row) -> CGFloat {
+        switch row {
+        case .set: return setCardH
+        case .diff: return diffCardH
+        }
+    }
+
+    private func gapBetween(_ prev: Row, _ next: Row) -> CGFloat {
+        switch (prev, next) {
+        case (.set, .diff): return 5 * uiK
+        case (.diff, .diff): return 4.5 * uiK
+        case (.diff, .set): return 11 * uiK
+        case (.set, .set): return 7.5 * uiK
+        }
+    }
+
     private func rebuildRows() {
         rows = []
         for set in visible {
@@ -371,9 +405,19 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
                 set.diffs.sorted { $0.shown < $1.shown }.forEach { rows.append(.diff(set, $0)) }
             }
         }
+        rowCenters.removeAll(keepingCapacity: true)
+        rowCenters.reserveCapacity(rows.count)
+        var cursor: CGFloat = 0
+        for i in 0..<rows.count {
+            if i > 0 {
+                let prev = rows[i - 1], curr = rows[i]
+                cursor += rowHeight(for: prev) / 2 + gapBetween(prev, curr) + rowHeight(for: curr) / 2
+            }
+            rowCenters.append(cursor)
+        }
         rowNodes.values.forEach { $0.removeFromParent() }
         rowNodes.removeAll()
-        rowThumbs.removeAll()
+        rowBanners.removeAll()
         clampScroll()
     }
 
@@ -397,8 +441,8 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
         rebuildRows()
         updateInfo()
         setBackground(diff.flatMap { set.backgroundURL($0) })
-        if let index = rowIndex(of: diff, in: set) ?? rowIndex(of: nil, in: set) {
-            if jump { scroll = CGFloat(index) * pitch } else { scrollTarget = CGFloat(index) * pitch }
+        if let index = rowIndex(of: diff, in: set) ?? rowIndex(of: nil, in: set), index < rowCenters.count {
+            if jump { scroll = rowCenters[index] } else { scrollTarget = rowCenters[index] }
         }
     }
 
@@ -651,205 +695,599 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
             ?? set.diffs.compactMap { set.backgroundURL($0) }.first
     }
 
-    private func defaultThumbnailTexture() -> SKTexture {
-        if let cached = fallbackThumbTexture { return cached }
-        let name = Assets.hasCustom("songselect-background") ? "songselect-background" : "menu-background"
-        let sprite = Assets.sprite(name)
-        let tex = sprite.texture ?? SKTexture()
-        fallbackThumbTexture = tex
+    // MARK: osu!lazer mobile-style star spectrum & card rendering
+
+    private static func lazerStarColor(for stars: Double) -> UIColor {
+        let stops: [(Double, CGFloat, CGFloat, CGFloat)] = [
+            (0.10, 0.26, 0.56, 0.98),
+            (1.25, 0.31, 0.75, 1.00),
+            (2.00, 0.31, 0.99, 0.83),
+            (2.50, 0.49, 1.00, 0.31),
+            (3.30, 0.96, 0.94, 0.36),
+            (4.20, 1.00, 0.50, 0.41),
+            (4.90, 1.00, 0.31, 0.44),
+            (5.80, 0.78, 0.27, 0.72),
+            (6.70, 0.40, 0.39, 0.87),
+            (7.70, 0.19, 0.17, 0.68),
+            (9.00, 0.24, 0.16, 0.46)
+        ]
+        if stars <= stops[0].0 {
+            return UIColor(red: stops[0].1, green: stops[0].2, blue: stops[0].3, alpha: 1)
+        }
+        for i in 0..<(stops.count - 1) {
+            let a = stops[i], b = stops[i + 1]
+            if stars <= b.0 {
+                let t = CGFloat((stars - a.0) / max(0.001, b.0 - a.0))
+                return UIColor(
+                    red: a.1 + (b.1 - a.1) * t,
+                    green: a.2 + (b.2 - a.2) * t,
+                    blue: a.3 + (b.3 - a.3) * t,
+                    alpha: 1
+                )
+            }
+        }
+        let last = stops[stops.count - 1]
+        return UIColor(red: last.1, green: last.2, blue: last.3, alpha: 1)
+    }
+
+    private static func blendColor(_ a: UIColor, with b: UIColor, amount: CGFloat) -> UIColor {
+        var r1: CGFloat = 0, g1: CGFloat = 0, b1: CGFloat = 0, a1: CGFloat = 0
+        var r2: CGFloat = 0, g2: CGFloat = 0, b2: CGFloat = 0, a2: CGFloat = 0
+        a.getRed(&r1, green: &g1, blue: &b1, alpha: &a1)
+        b.getRed(&r2, green: &g2, blue: &b2, alpha: &a2)
+        let t = max(0, min(1, amount))
+        return UIColor(
+            red: r1 + (r2 - r1) * t,
+            green: g1 + (g2 - g1) * t,
+            blue: b1 + (b2 - b1) * t,
+            alpha: a1 + (a2 - a1) * t
+        )
+    }
+
+    private static func pillTextColor(for stars: Double, bg: UIColor) -> UIColor {
+        if stars >= 6.8 {
+            return UIColor(red: 1.0, green: 0.88, blue: 0.42, alpha: 1)
+        }
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        bg.getRed(&r, green: &g, blue: &b, alpha: &a)
+        let lum = 0.299 * r + 0.587 * g + 0.114 * b
+        return lum > 0.56 ? UIColor(red: 0.08, green: 0.09, blue: 0.13, alpha: 1) : .white
+    }
+
+    private static func roundedLeftPath(in rect: CGRect, radius: CGFloat) -> UIBezierPath {
+        UIBezierPath(
+            roundedRect: rect,
+            byRoundingCorners: [.topLeft, .bottomLeft],
+            cornerRadii: CGSize(width: radius, height: radius)
+        )
+    }
+
+    private static func drawMiniStar(in ctx: CGContext, center: CGPoint, outerR: CGFloat, innerR: CGFloat, color: UIColor) {
+        ctx.saveGState()
+        ctx.beginPath()
+        for k in 0..<10 {
+            let ang = CGFloat(k) * .pi / 5.0 - .pi / 2.0
+            let rad = (k % 2 == 0) ? outerR : innerR
+            let pt = CGPoint(x: center.x + cos(ang) * rad, y: center.y + sin(ang) * rad)
+            if k == 0 { ctx.move(to: pt) } else { ctx.addLine(to: pt) }
+        }
+        ctx.closePath()
+        ctx.setFillColor(color.cgColor)
+        ctx.fillPath()
+        ctx.restoreGState()
+    }
+
+    private func defaultBannerTexture() -> SKTexture {
+        if let cached = fallbackBannerTexture { return cached }
+        let texSize = CGSize(width: cardWidth, height: setCardH)
+        let img = Self.renderSetBannerImage(nil, size: texSize, cornerRadius: 11 * uiK)
+        let tex = SKTexture(image: img)
+        fallbackBannerTexture = tex
         return tex
     }
 
-    private func thumbnailTexture(for url: URL?) -> SKTexture {
-        guard let url else { return defaultThumbnailTexture() }
+    private func bannerTexture(for url: URL?) -> SKTexture {
+        guard let url else { return defaultBannerTexture() }
         let key = url.path
-        if let cached = thumbCache[key] { return cached }
-        if !thumbLoading.contains(key) {
-            thumbLoading.insert(key)
-            let targetSize = CGSize(width: 160, height: 128)
+        if let cached = bannerCache[key] { return cached }
+        if !bannerLoading.contains(key) {
+            bannerLoading.insert(key)
+            let texSize = CGSize(width: cardWidth, height: setCardH)
+            let radius = 11 * uiK
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 let rawImage = UIImage(contentsOfFile: url.path)
-                let cropped = rawImage.map { Self.cropThumbnail($0, to: targetSize) }
+                let rendered = rawImage.map { Self.renderSetBannerImage($0, size: texSize, cornerRadius: radius) }
                 DispatchQueue.main.async {
                     guard let self else { return }
-                    self.thumbLoading.remove(key)
-                    let finalImage = cropped ?? BeatmapFiles.image(at: url).map { Self.cropThumbnail($0, to: targetSize) }
+                    self.bannerLoading.remove(key)
+                    let finalImage = rendered ?? BeatmapFiles.image(at: url).map { Self.renderSetBannerImage($0, size: texSize, cornerRadius: radius) }
                     guard let finalImage else { return }
-                    if self.thumbCache.count > 160 { self.thumbCache.removeAll() }
+                    if self.bannerCache.count > 140 { self.bannerCache.removeAll() }
                     let tex = SKTexture(image: finalImage)
-                    self.thumbCache[key] = tex
-                    for (_, item) in self.rowThumbs where item.path == key {
+                    self.bannerCache[key] = tex
+                    for (_, item) in self.rowBanners where item.path == key {
                         item.sprite.texture = tex
-                        item.sprite.colorBlendFactor = 0
                     }
                 }
             }
         }
-        return defaultThumbnailTexture()
+        return defaultBannerTexture()
     }
 
-    private static func cropThumbnail(_ image: UIImage, to target: CGSize) -> UIImage {
-        let renderer = UIGraphicsImageRenderer(size: target)
+    private static func renderSetBannerImage(_ image: UIImage?, size: CGSize, cornerRadius: CGFloat) -> UIImage {
+        let fmt = UIGraphicsImageRendererFormat.default()
+        fmt.scale = 1.5
+        fmt.opaque = false
+        let renderer = UIGraphicsImageRenderer(size: size, format: fmt)
         return renderer.image { ctx in
-            let rect = CGRect(origin: .zero, size: target)
-            UIBezierPath(roundedRect: rect, cornerRadius: 8).addClip()
-            let sx = target.width / max(1, image.size.width)
-            let sy = target.height / max(1, image.size.height)
-            let s = max(sx, sy)
-            let w = image.size.width * s
-            let h = image.size.height * s
-            image.draw(in: CGRect(x: (target.width - w) / 2, y: (target.height - h) / 2, width: w, height: h))
+            let cg = ctx.cgContext
+            let rect = CGRect(origin: .zero, size: size)
+            let clip = roundedLeftPath(in: rect, radius: cornerRadius)
+            clip.addClip()
+
+            // Base sleek dark slate fill
+            cg.setFillColor(UIColor(red: 0.085, green: 0.095, blue: 0.140, alpha: 0.96).cgColor)
+            cg.fill(rect)
+
+            if let image {
+                let sx = size.width / max(1, image.size.width)
+                let sy = size.height / max(1, image.size.height)
+                let s = max(sx, sy)
+                let w = image.size.width * s
+                let h = image.size.height * s
+                // Bias artwork slightly right so subjects shine clearly on the right half like osu!lazer
+                let drawRect = CGRect(x: (size.width - w) * 0.5 + size.width * 0.05, y: (size.height - h) * 0.5, width: w, height: h)
+                image.draw(in: drawRect)
+            } else {
+                // Clean diagonal slate-blue fallback shimmer when a beatmap has no BG image
+                let cs = CGColorSpaceCreateDeviceRGB()
+                let cols = [
+                    UIColor(red: 0.11, green: 0.13, blue: 0.20, alpha: 1).cgColor,
+                    UIColor(red: 0.17, green: 0.22, blue: 0.34, alpha: 1).cgColor
+                ] as CFArray
+                if let g = CGGradient(colorsSpace: cs, colors: cols, locations: [0, 1]) {
+                    cg.drawLinearGradient(g, start: .zero, end: CGPoint(x: size.width, y: size.height), options: [])
+                }
+            }
+
+            // Signature osu!lazer smooth horizontal dark scrim so left text is crisp while right art stays vivid
+            let cs = CGColorSpaceCreateDeviceRGB()
+            let scrimColors = [
+                UIColor(red: 0.055, green: 0.062, blue: 0.095, alpha: 0.94).cgColor,
+                UIColor(red: 0.060, green: 0.068, blue: 0.105, alpha: 0.84).cgColor,
+                UIColor(red: 0.070, green: 0.080, blue: 0.120, alpha: 0.34).cgColor,
+                UIColor(red: 0.060, green: 0.070, blue: 0.110, alpha: 0.16).cgColor
+            ] as CFArray
+            if let grad = CGGradient(colorsSpace: cs, colors: scrimColors, locations: [0.0, 0.40, 0.72, 1.0]) {
+                cg.drawLinearGradient(grad, start: CGPoint(x: 0, y: size.height / 2),
+                                      end: CGPoint(x: size.width, y: size.height / 2), options: [])
+            }
+
+            // Subtle top highlight hairline
+            cg.setFillColor(UIColor(white: 1, alpha: 0.10).cgColor)
+            cg.fill(CGRect(x: 0, y: 0, width: size.width, height: 1))
         }
     }
 
-    private func fitted(_ text: String, fontSize: CGFloat, availableWidth: CGFloat) -> String {
-        let limit = max(8, Int(availableWidth / (fontSize * 0.52)))
-        return text.count > limit ? String(text.prefix(limit - 1)) + "\u{2026}" : text
+    private func renderSetOverlay(set: SetInfo, expanded: Bool, leftEdge: CGFloat) -> SKTexture {
+        let size = CGSize(width: cardWidth, height: setCardH)
+        let k = uiK
+        let cornerR = 11 * k
+        let safeRightX = max(size.width * 0.55, (self.size.width - max(22 * k, Router.shared.safeInset * 0.55)) - leftEdge)
+
+        let fmt = UIGraphicsImageRendererFormat.default()
+        fmt.scale = 1.5
+        fmt.opaque = false
+        let renderer = UIGraphicsImageRenderer(size: size, format: fmt)
+
+        let img = renderer.image { ctx in
+            let cg = ctx.cgContext
+            let rect = CGRect(origin: .zero, size: size)
+            let clip = Self.roundedLeftPath(in: rect, radius: cornerR)
+            clip.addClip()
+
+            let handleW: CGFloat = expanded ? 22 * k : 0
+            if expanded {
+                // Signature osu!lazer bright white left handle tab with subtle '>' chevron
+                let handleRect = CGRect(x: 0, y: 0, width: handleW, height: size.height)
+                cg.setFillColor(UIColor(white: 0.98, alpha: 0.98).cgColor)
+                cg.fill(handleRect)
+
+                let cx = handleW * 0.52
+                let cy = size.height * 0.5
+                let s = 4.2 * k
+                cg.setStrokeColor(UIColor(red: 0.14, green: 0.16, blue: 0.22, alpha: 0.95).cgColor)
+                cg.setLineWidth(2.0 * k)
+                cg.setLineCap(.round)
+                cg.setLineJoin(.round)
+                cg.move(to: CGPoint(x: cx - s * 0.55, y: cy - s))
+                cg.addLine(to: CGPoint(x: cx + s * 0.45, y: cy))
+                cg.addLine(to: CGPoint(x: cx - s * 0.55, y: cy + s))
+                cg.strokePath()
+            }
+
+            let textLeft = handleW + 14 * k
+            let textMaxW = max(120 * k, safeRightX - textLeft - 8 * k)
+
+            let titleStyle = NSMutableParagraphStyle()
+            titleStyle.lineBreakMode = .byTruncatingTail
+            let shadow = NSShadow()
+            shadow.shadowColor = UIColor(white: 0, alpha: 0.72)
+            shadow.shadowOffset = CGSize(width: 0, height: 1.5)
+            shadow.shadowBlurRadius = 3
+
+            // Line 1: Bold Song Title
+            let titleStr = (set.isFavorite ? "★ " : "") + set.displayTitle()
+            let titleAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 19.5 * k, weight: .bold),
+                .foregroundColor: UIColor.white,
+                .paragraphStyle: titleStyle,
+                .shadow: shadow
+            ]
+            NSString(string: titleStr).draw(
+                in: CGRect(x: textLeft, y: 10 * k, width: textMaxW, height: 26 * k),
+                withAttributes: titleAttrs
+            )
+
+            // Line 2: Artist
+            let artistStr = set.displayArtist()
+            let artistAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 13.5 * k, weight: .medium),
+                .foregroundColor: UIColor(white: 0.94, alpha: 0.88),
+                .paragraphStyle: titleStyle,
+                .shadow: shadow
+            ]
+            NSString(string: artistStr).draw(
+                in: CGRect(x: textLeft, y: 36.5 * k, width: textMaxW, height: 20 * k),
+                withAttributes: artistAttrs
+            )
+
+            // Line 3: Status Pill + osu! mode ring + colored vertical difficulty spectrum pills (just like osu!lazer!)
+            let rowY = 62 * k
+            let pillH = 17.5 * k
+            let badgeText = set.isFavorite ? L10n.t("收藏", "Fav") : L10n.t("本地", "Local")
+            let badgeBg = set.isFavorite
+                ? UIColor(red: 1.00, green: 0.44, blue: 0.68, alpha: 1)
+                : UIColor(red: 0.68, green: 0.94, blue: 0.42, alpha: 1)
+            let badgeFg = UIColor(red: 0.10, green: 0.12, blue: 0.15, alpha: 1)
+            let badgeAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 10.5 * k, weight: .heavy),
+                .foregroundColor: badgeFg
+            ]
+            let badgeSize = NSString(string: badgeText).size(withAttributes: badgeAttrs)
+            let badgeW = max(36 * k, badgeSize.width + 14 * k)
+            let badgeRect = CGRect(x: textLeft, y: rowY, width: badgeW, height: pillH)
+            cg.setFillColor(badgeBg.cgColor)
+            UIBezierPath(roundedRect: badgeRect, cornerRadius: pillH / 2).fill()
+            NSString(string: badgeText).draw(
+                at: CGPoint(x: badgeRect.midX - badgeSize.width / 2, y: badgeRect.midY - badgeSize.height / 2),
+                withAttributes: badgeAttrs
+            )
+
+            // Crisp mini osu! circle icon
+            let ringR = 7.2 * k
+            let ringCenter = CGPoint(x: badgeRect.maxX + 10 * k + ringR, y: rowY + pillH / 2)
+            cg.setStrokeColor(UIColor(white: 1, alpha: 0.92).cgColor)
+            cg.setLineWidth(1.6 * k)
+            cg.addArc(center: ringCenter, radius: ringR, startAngle: 0, endAngle: .pi * 2, clockwise: false)
+            cg.strokePath()
+            cg.setFillColor(UIColor(white: 1, alpha: 0.92).cgColor)
+            cg.addArc(center: ringCenter, radius: 3.0 * k, startAngle: 0, endAngle: .pi * 2, clockwise: false)
+            cg.fillPath()
+
+            // Colored vertical difficulty spectrum pills
+            let sortedDiffs = set.diffs.sorted { $0.shown < $1.shown }
+            let barW = 5.5 * k
+            let barH = 13.5 * k
+            let barGap = 3.2 * k
+            var barX = ringCenter.x + ringR + 8 * k
+            let maxBars = min(14, sortedDiffs.count)
+            for idx in 0..<maxBars {
+                if barX + barW > safeRightX - 10 * k { break }
+                let col = Self.lazerStarColor(for: sortedDiffs[idx].shown)
+                let barRect = CGRect(x: barX, y: rowY + (pillH - barH) / 2, width: barW, height: barH)
+                cg.setFillColor(col.cgColor)
+                UIBezierPath(roundedRect: barRect, cornerRadius: barW / 2).fill()
+                barX += barW + barGap
+            }
+            if sortedDiffs.count > maxBars {
+                let extraStr = "+\(sortedDiffs.count - maxBars)"
+                let extraAttrs: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.systemFont(ofSize: 10.5 * k, weight: .bold),
+                    .foregroundColor: UIColor(white: 1, alpha: 0.78)
+                ]
+                NSString(string: extraStr).draw(at: CGPoint(x: barX + 2 * k, y: rowY + 2 * k), withAttributes: extraAttrs)
+            }
+
+            // Crisp border (stronger luminous light-blue/white border when expanded)
+            let borderInset = expanded ? 1.0 : 0.5
+            let borderPath = Self.roundedLeftPath(in: rect.insetBy(dx: borderInset, dy: borderInset), radius: cornerR)
+            borderPath.lineWidth = expanded ? 2.0 * k : 1.0 * k
+            (expanded
+                ? UIColor(red: 0.78, green: 0.92, blue: 1.0, alpha: 0.92)
+                : UIColor(white: 1, alpha: 0.16)).setStroke()
+            borderPath.stroke()
+        }
+        return SKTexture(image: img)
+    }
+
+    private func renderDiffCard(set: SetInfo, diff: DiffInfo, selected: Bool, leftEdge: CGFloat) -> SKTexture {
+        let size = CGSize(width: cardWidth, height: diffCardH)
+        let k = uiK
+        let cornerR = 10 * k
+        let safeRightX = max(size.width * 0.55, (self.size.width - max(22 * k, Router.shared.safeInset * 0.55)) - leftEdge)
+
+        let mapKey = "\(set.folder)/\(diff.file)"
+        let mods = Mods.saved
+        let effectiveStars = AkatsukiPP.attributes(forMapKey: mapKey, mods: mods)?.stars ?? diff.shown
+        let starCol = Self.lazerStarColor(for: effectiveStars)
+        let pillFg = Self.pillTextColor(for: effectiveStars, bg: starCol)
+        let bestMark = bestMarkByMap[mapKey]
+
+        let fmt = UIGraphicsImageRendererFormat.default()
+        fmt.scale = 1.5
+        fmt.opaque = false
+        let renderer = UIGraphicsImageRenderer(size: size, format: fmt)
+
+        let img = renderer.image { ctx in
+            let cg = ctx.cgContext
+            let rect = CGRect(origin: .zero, size: size)
+            let clip = Self.roundedLeftPath(in: rect, radius: cornerR)
+            clip.addClip()
+
+            // Base horizontal color-tinted card gradient
+            let darkBase = UIColor(red: 0.115, green: 0.125, blue: 0.175, alpha: 1)
+            let leftTint = Self.blendColor(darkBase, with: starCol, amount: selected ? 0.42 : 0.18)
+                .withAlphaComponent(selected ? 0.97 : 0.90)
+            let rightTint = Self.blendColor(darkBase, with: starCol, amount: selected ? 0.18 : 0.06)
+                .withAlphaComponent(selected ? 0.95 : 0.86)
+            let cs = CGColorSpaceCreateDeviceRGB()
+            if let grad = CGGradient(colorsSpace: cs, colors: [leftTint.cgColor, rightTint.cgColor] as CFArray, locations: [0, 1]) {
+                cg.drawLinearGradient(grad, start: CGPoint(x: 0, y: size.height / 2),
+                                      end: CGPoint(x: size.width, y: size.height / 2), options: [])
+            }
+
+            // Colored left accent cap (thicker & brighter when selected)
+            let capW: CGFloat = selected ? 20 * k : 14 * k
+            cg.setFillColor(starCol.cgColor)
+            cg.fill(CGRect(x: 0, y: 0, width: capW, height: size.height))
+
+            if selected {
+                // Crisp inner white indicator triangle/bar on the left cap for instant active-row feedback
+                let cx = capW * 0.52
+                let cy = size.height * 0.5
+                let s = 4.2 * k
+                cg.setFillColor(pillFg.withAlphaComponent(0.92).cgColor)
+                cg.beginPath()
+                cg.move(to: CGPoint(x: cx - s * 0.55, y: cy - s))
+                cg.addLine(to: CGPoint(x: cx + s * 0.85, y: cy))
+                cg.addLine(to: CGPoint(x: cx - s * 0.55, y: cy + s))
+                cg.closePath()
+                cg.fillPath()
+
+                // Subtle top gloss shimmer across selected card
+                cg.setFillColor(UIColor(white: 1, alpha: 0.14).cgColor)
+                cg.fill(CGRect(x: capW, y: 0, width: size.width - capW, height: 1.5 * k))
+            }
+
+            // Right-side elements: optional Play pill when selected + best local grade badge
+            var contentRightLimit = safeRightX - 8 * k
+            if selected {
+                let playText = L10n.t("▶ 开始", "▶ PLAY")
+                let playAttrs: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.systemFont(ofSize: 12 * k, weight: .heavy),
+                    .foregroundColor: pillFg
+                ]
+                let pSize = NSString(string: playText).size(withAttributes: playAttrs)
+                let pW = pSize.width + 18 * k
+                let pH = 24 * k
+                let pRect = CGRect(x: contentRightLimit - pW, y: (size.height - pH) / 2, width: pW, height: pH)
+                cg.setFillColor(starCol.cgColor)
+                UIBezierPath(roundedRect: pRect, cornerRadius: pH / 2).fill()
+                NSString(string: playText).draw(
+                    at: CGPoint(x: pRect.midX - pSize.width / 2, y: pRect.midY - pSize.height / 2),
+                    withAttributes: playAttrs
+                )
+                contentRightLimit = pRect.minX - 8 * k
+            }
+
+            if let mark = bestMark {
+                let gradeText = Self.displayMark(mark)
+                let gradeCol = Self.markColor(mark)
+                let gradeAttrs: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.systemFont(ofSize: 13.5 * k, weight: .heavy),
+                    .foregroundColor: gradeCol
+                ]
+                let gSize = NSString(string: gradeText).size(withAttributes: gradeAttrs)
+                let gW = max(28 * k, gSize.width + 12 * k)
+                let gH = 22 * k
+                let gRect = CGRect(x: contentRightLimit - gW, y: (size.height - gH) / 2, width: gW, height: gH)
+                cg.setFillColor(UIColor(red: 0.06, green: 0.07, blue: 0.11, alpha: 0.72).cgColor)
+                UIBezierPath(roundedRect: gRect, cornerRadius: 6 * k).fill()
+                let gStroke = UIBezierPath(roundedRect: gRect, cornerRadius: 6 * k)
+                gStroke.lineWidth = 1.0 * k
+                gradeCol.withAlphaComponent(0.55).setStroke()
+                gStroke.stroke()
+                NSString(string: gradeText).draw(
+                    at: CGPoint(x: gRect.midX - gSize.width / 2, y: gRect.midY - gSize.height / 2),
+                    withAttributes: gradeAttrs
+                )
+                contentRightLimit = gRect.minX - 8 * k
+            }
+
+            let textLeft = capW + 12 * k
+            let textMaxW = max(100 * k, contentRightLimit - textLeft)
+
+            // Top line: Bold Difficulty Name + muted "谱师: Creator"
+            let topY = 8 * k
+            let diffFont = UIFont.systemFont(ofSize: 16.5 * k, weight: .bold)
+            let mapperFont = UIFont.systemFont(ofSize: 12 * k, weight: .medium)
+            let trunc = NSMutableParagraphStyle()
+            trunc.lineBreakMode = .byTruncatingTail
+
+            let fullLine = NSMutableAttributedString(
+                string: diff.version,
+                attributes: [
+                    .font: diffFont,
+                    .foregroundColor: UIColor.white,
+                    .paragraphStyle: trunc
+                ]
+            )
+            let mapperSuffix = "  \(L10n.t("谱师：", "mapped by "))\(set.creator)"
+            fullLine.append(NSAttributedString(
+                string: mapperSuffix,
+                attributes: [
+                    .font: mapperFont,
+                    .foregroundColor: UIColor(white: 1, alpha: selected ? 0.78 : 0.62),
+                    .paragraphStyle: trunc
+                ]
+            ))
+            fullLine.draw(in: CGRect(x: textLeft, y: topY, width: textMaxW, height: 22 * k))
+
+            // Bottom line: Star rating capsule pill ("★ 5.59") + mini star icons row
+            let botY = 33.5 * k
+            let pillH = 18.5 * k
+            let starStr = String(format: "★ %.2f", effectiveStars)
+            let starAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.monospacedDigitSystemFont(ofSize: 11.5 * k, weight: .heavy),
+                .foregroundColor: pillFg
+            ]
+            let sSize = NSString(string: starStr).size(withAttributes: starAttrs)
+            let pillW = max(56 * k, sSize.width + 16 * k)
+            let pillRect = CGRect(x: textLeft, y: botY, width: pillW, height: pillH)
+            cg.setFillColor(starCol.cgColor)
+            UIBezierPath(roundedRect: pillRect, cornerRadius: pillH / 2).fill()
+            NSString(string: starStr).draw(
+                at: CGPoint(x: pillRect.midX - sSize.width / 2, y: pillRect.midY - sSize.height / 2),
+                withAttributes: starAttrs
+            )
+
+            // Mini star dots / stars (1..10) right next to the pill
+            let starCenterY = botY + pillH / 2
+            var sx = pillRect.maxX + 12 * k
+            let stepX = 12.5 * k
+            let fullStars = Int(effectiveStars)
+            let fracStar = effectiveStars - Double(fullStars)
+            let maxMini = 10
+            for m in 0..<maxMini {
+                if sx + 6 * k > contentRightLimit { break }
+                if m < fullStars {
+                    Self.drawMiniStar(in: cg, center: CGPoint(x: sx, y: starCenterY),
+                                      outerR: 5.0 * k, innerR: 2.2 * k, color: starCol)
+                } else if m == fullStars && fracStar > 0.15 {
+                    let fracScale = CGFloat(0.55 + 0.45 * fracStar)
+                    Self.drawMiniStar(in: cg, center: CGPoint(x: sx, y: starCenterY),
+                                      outerR: 5.0 * k * fracScale, innerR: 2.2 * k * fracScale,
+                                      color: starCol.withAlphaComponent(CGFloat(0.45 + 0.55 * fracStar)))
+                } else {
+                    cg.setFillColor(starCol.withAlphaComponent(selected ? 0.24 : 0.16).cgColor)
+                    cg.addArc(center: CGPoint(x: sx, y: starCenterY), radius: 1.6 * k,
+                              startAngle: 0, endAngle: .pi * 2, clockwise: false)
+                    cg.fillPath()
+                }
+                sx += stepX
+            }
+
+            // Card border (vivid bright rim when selected, subtle tinted rim when unselected)
+            let inset: CGFloat = selected ? 1.2 * k : 0.6 * k
+            let borderPath = Self.roundedLeftPath(in: rect.insetBy(dx: inset, dy: inset), radius: cornerR)
+            borderPath.lineWidth = selected ? 2.4 * k : 1.0 * k
+            let borderColor = selected
+                ? Self.blendColor(starCol, with: .white, amount: 0.45)
+                : starCol.withAlphaComponent(0.36)
+            borderColor.setStroke()
+            borderPath.stroke()
+        }
+        return SKTexture(image: img)
+    }
+
+    private func rowLeftEdge(for index: Int) -> CGFloat {
+        switch rows[index] {
+        case let .set(set):
+            return (set.folder == selectedSet?.folder) ? expandedSetLeftX : collapsedLeftX
+        case let .diff(_, diff):
+            return (diff.file == selectedDiff?.file) ? selectedDiffLeftX : diffLeftX
+        }
     }
 
     private func makeRow(_ index: Int) -> SKNode {
         let node = SKNode()
-        node.zPosition = -CGFloat(index) * 0.01
-        let skinned = Assets.hasCustom("menu-button-background")
-        let bg = Assets.sprite("menu-button-background")
-        bg.size = CGSize(width: itemW, height: itemH)
-        bg.name = "row\(index)"
-        bg.zPosition = 0
-        bg.color = .white
-        bg.colorBlendFactor = skinned ? 0 : 1
-        node.addChild(bg)
-
-        let visibleRight = -itemW / 2 + itemW * 0.62
-        var left = -itemW / 2 + itemW * 0.055
-        var title = "", subtitle = ""
-        var textColour = UIColor.white
-        var stars: Double?
+        let leftEdge = rowLeftEdge(for: index)
 
         switch rows[index] {
         case let .set(set):
-            // Show beatmap BG thumbnail preview only on song (set) rows
-            let thumbH = itemH * 0.78
-            let thumbW = thumbH * 1.25
-            let thumbX = -itemW / 2 + itemW * 0.032 + thumbW / 2
+            let expanded = (set.folder == selectedSet?.folder)
+            node.zPosition = expanded ? 2.0 : 0.5 - CGFloat(index) * 0.0001
             let bgURL = backgroundURL(for: set)
-            let hasCachedThumb = bgURL.flatMap { thumbCache[$0.path] } != nil
-            let thumbSprite = SKSpriteNode(texture: thumbnailTexture(for: bgURL), size: CGSize(width: thumbW, height: thumbH))
-            thumbSprite.name = "row\(index)"
-            thumbSprite.position = CGPoint(x: thumbX, y: 0)
-            thumbSprite.zPosition = 1
-            if bgURL != nil && !hasCachedThumb {
-                thumbSprite.color = UIColor(white: 0.35, alpha: 1)
-                thumbSprite.colorBlendFactor = 0.65
-            }
-            node.addChild(thumbSprite)
-            rowThumbs[index] = (thumbSprite, bgURL?.path)
+            let bannerSprite = SKSpriteNode(texture: bannerTexture(for: bgURL), size: CGSize(width: cardWidth, height: setCardH))
+            bannerSprite.name = "row\(index)"
+            bannerSprite.zPosition = 0
+            node.addChild(bannerSprite)
+            rowBanners[index] = (bannerSprite, bgURL?.path)
 
-            let thumbFrame = SKShapeNode(rectOf: CGSize(width: thumbW + 2, height: thumbH + 2), cornerRadius: 5)
-            thumbFrame.name = "row\(index)"
-            thumbFrame.fillColor = .clear
-            thumbFrame.strokeColor = UIColor(white: 1, alpha: 0.35)
-            thumbFrame.lineWidth = 1
-            thumbFrame.position = thumbSprite.position
-            thumbFrame.zPosition = 1.1
-            node.addChild(thumbFrame)
+            let overlayTex = renderSetOverlay(set: set, expanded: expanded, leftEdge: leftEdge)
+            let overlaySprite = SKSpriteNode(texture: overlayTex, size: CGSize(width: cardWidth, height: setCardH))
+            overlaySprite.name = "row\(index)"
+            overlaySprite.zPosition = 0.5
+            node.addChild(overlaySprite)
 
-            left = thumbX + thumbW / 2 + itemH * 0.14
-            title = (set.isFavorite ? "\u{2605} " : "") + set.displayTitle()
-            subtitle = "\(set.displayArtist()) // \(set.creator)"
-            if !skinned { bg.color = UIColor(red: 0.96, green: 0.58, blue: 0.08, alpha: 1) }
-            bg.alpha = set.folder == selectedSet?.folder ? 1 : 0.85
-
-        case let .diff(_, diff):
-            title = "\(diff.version) (\(selectedSet?.creator ?? ""))"
-            stars = diff.shown
-            let selected = diff.file == selectedDiff?.file
-            if skinned {
-                bg.alpha = selected ? 1 : 0.7
-            } else {
-                bg.color = selected ? .white : UIColor(red: 0.1, green: 0.1, blue: 0.85, alpha: 1)
-                textColour = selected ? .black : .white
-            }
+        case let .diff(set, diff):
+            let selected = (diff.file == selectedDiff?.file)
+            node.zPosition = selected ? 3.0 : 1.2 - CGFloat(index) * 0.0001
+            let cardTex = renderDiffCard(set: set, diff: diff, selected: selected, leftEdge: leftEdge)
+            let cardSprite = SKSpriteNode(texture: cardTex, size: CGSize(width: cardWidth, height: diffCardH))
+            cardSprite.name = "row\(index)"
+            cardSprite.zPosition = 0
+            node.addChild(cardSprite)
         }
 
-        let availableTextW = max(itemW * 0.25, visibleRight - left)
-        let titleSize = stars == nil ? itemH * 0.26 : itemH * 0.27
-        let titleLabel = SKLabelNode(fontNamed: "HelveticaNeue-Medium")
-        titleLabel.text = fitted(title, fontSize: titleSize, availableWidth: availableTextW)
-        titleLabel.fontSize = titleSize
-        titleLabel.fontColor = textColour
-        titleLabel.horizontalAlignmentMode = .left
-        titleLabel.verticalAlignmentMode = .center
-        titleLabel.position = CGPoint(x: left, y: itemH * 0.17)
-        titleLabel.zPosition = 1
-        node.addChild(titleLabel)
-        if skinned { addShadow(to: titleLabel, in: node) }
-
-        if let stars {
-            let full = Int(stars)
-            for i in 0..<min(10, full + 1) {
-                let star = Assets.sprite("star")
-                let fraction = i < full ? 1 : CGFloat(stars - Double(full))
-                guard fraction > 0.05 else { continue }
-                star.setScale(itemH * 0.0085 * (0.35 + 0.65 * fraction))
-                if !skinned {
-                    star.colorBlendFactor = 1
-                    star.color = textColour == .black ? UIColor(white: 0.3, alpha: 1) : .white
-                }
-                star.position = CGPoint(x: left + itemH * 0.18 + CGFloat(i) * itemH * 0.33, y: -itemH * 0.2)
-                star.zPosition = 1
-                node.addChild(star)
-            }
-        } else {
-            let subSize = itemH * 0.21
-            let sub = SKLabelNode(fontNamed: "HelveticaNeue")
-            sub.text = fitted(subtitle, fontSize: subSize, availableWidth: availableTextW)
-            sub.fontSize = subSize
-            sub.fontColor = textColour
-            sub.horizontalAlignmentMode = .left
-            sub.verticalAlignmentMode = .center
-            sub.position = CGPoint(x: left, y: -itemH * 0.2)
-            sub.zPosition = 1
-            node.addChild(sub)
-            if skinned { addShadow(to: sub, in: node) }
-        }
         list.addChild(node)
         return node
     }
 
-    /// Dark copy behind a label, so text stays readable on busy skin artwork.
-    private func addShadow(to label: SKLabelNode, in node: SKNode) {
-        let shadow = SKLabelNode(fontNamed: label.fontName)
-        shadow.text = label.text
-        shadow.fontSize = label.fontSize
-        shadow.fontColor = UIColor(white: 0, alpha: 0.8)
-        shadow.horizontalAlignmentMode = label.horizontalAlignmentMode
-        shadow.verticalAlignmentMode = label.verticalAlignmentMode
-        shadow.position = CGPoint(x: label.position.x + 1.5, y: label.position.y - 1.5)
-        shadow.zPosition = 0.5
-        node.addChild(shadow)
+    private func firstVisibleRow(minCenter: CGFloat) -> Int {
+        var lo = 0, hi = rowCenters.count - 1
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if rowCenters[mid] < minCenter { lo = mid + 1 } else { hi = mid }
+        }
+        return max(0, lo - 1)
+    }
+
+    private func lastVisibleRow(maxCenter: CGFloat) -> Int {
+        var lo = 0, hi = rowCenters.count - 1
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2
+            if rowCenters[mid] > maxCenter { hi = mid - 1 } else { lo = mid }
+        }
+        return min(rowCenters.count - 1, lo + 1)
     }
 
     private func layoutRows() {
-        guard !rows.isEmpty else { return }
-        let half = size.height / 2
-        let first = max(0, Int((scroll - half) / pitch) - 1)
-        let last = min(rows.count - 1, Int((scroll + half) / pitch) + 1)
+        guard !rows.isEmpty, rowCenters.count == rows.count else { return }
+        let focusY = size.height * 0.48
+        let margin = setCardH + 30
+        let minCenter = focusY + scroll - (size.height + margin)
+        let maxCenter = focusY + scroll + margin
+        let first = firstVisibleRow(minCenter: minCenter)
+        let last = lastVisibleRow(maxCenter: maxCenter)
+
         for (i, node) in rowNodes where i < first || i > last {
             node.removeFromParent()
             rowNodes[i] = nil
-            rowThumbs[i] = nil
+            rowBanners[i] = nil
         }
         guard first <= last else { return }
         for i in first...last {
             let node = rowNodes[i] ?? { let n = makeRow(i); rowNodes[i] = n; return n }()
-            let y = half + scroll - CGFloat(i) * pitch
-            let t = min(1, abs(y - half) / half)
-            node.position = CGPoint(x: size.width - itemW / 2 + itemW * 0.06 - (1 - t * t) * itemW * 0.1, y: y)
+            let y = focusY + scroll - rowCenters[i]
+            let leftEdge = rowLeftEdge(for: i)
+            node.position = CGPoint(x: leftEdge + cardWidth / 2, y: y)
         }
     }
 
     private func clampScroll() {
-        scroll = max(0, min(scroll, CGFloat(max(0, rows.count - 1)) * pitch))
+        scroll = max(0, min(scroll, rowCenters.last ?? 0))
     }
 
     private func clampScoreScroll() {
@@ -1209,7 +1647,7 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
         guard let index = candidates.min(by: { $0.1 < $1.1 })?.0 else { return }
         switch rows[index] {
         case let .set(set):
-            if set.folder == selectedSet?.folder { scrollTarget = CGFloat(index) * pitch; return }
+            if set.folder == selectedSet?.folder { if index < rowCenters.count { scrollTarget = rowCenters[index] }; return }
             let remembered = UserDefaults.standard.string(forKey: "diff.\(set.folder)")
             Sounds.shared.play("menuhit")
             select(set, set.diffs.first { $0.file == remembered } ?? set.diffs.sorted { $0.shown < $1.shown }.first)
@@ -1263,7 +1701,7 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
                 bpm: d.bpm, baseStars: d.shown
             )
         }
-        picker.onChange = { [weak self] in self?.updateModsLabel(); self?.updateInfo() }
+        picker.onChange = { [weak self] in self?.updateModsLabel(); self?.updateInfo(); self?.rebuildRows() }
         host?.present(picker, animated: true)
     }
 
