@@ -195,9 +195,9 @@ final class ObjectNode: SKNode {
             let rawPolyline = path.points.map(convert)
             self.sliderPolyline = Self.cleanPolyline(rawPolyline)
             self.sliderBorderSize = 122 * scale
-            self.sliderTrackSize = 112 * scale
+            self.sliderTrackSize = 110 * scale
             self.sliderBorderColor = res.sliderBorder
-            self.sliderTrackColor = res.sliderTrackOverride ?? darkened(color, 0.35)
+            self.sliderTrackColor = (res.sliderTrackOverride ?? darkened(color, 0.35)).withAlphaComponent(0.68)
             computeArcLengths()
 
             let sprite = SKSpriteNode()
@@ -227,11 +227,11 @@ final class ObjectNode: SKNode {
         head.addChild(circle)
 
         let overlay = SKSpriteNode(texture: overlaySpec.0, size: overlaySpec.1)
-        overlay.zPosition = 0.0004
+        overlay.zPosition = 0.1
         head.addChild(overlay)
 
         let digits = Self.makeComboDigits(object.comboNumber, digits: res.digits)
-        digits.zPosition = 0.0008
+        digits.zPosition = 0.2
         if res.comboAnim {
             digits.setScale(1.3)
             digits.run(.scale(to: 1, duration: min(0.3, preempt / 3)))
@@ -239,16 +239,16 @@ final class ObjectNode: SKNode {
         head.addChild(digits)
         head.position = convert(object.position)
         head.setScale(scale)
-        // osu!stable layering: place all hit circles and slider heads in a dedicated z-band (110..130)
-        // above all slider bodies (70..90), while preserving earlier-on-top order among heads.
-        head.zPosition = 40
+        // osu!stable layering: keep each object's head directly above its own slider body
+        // (strictly chronological across objects, with generous 2.0 object z-step and translucent slider tracks).
+        head.zPosition = 0.8
         addChild(head)
 
         approach.color = color
         approach.colorBlendFactor = 1
         approach.position = head.position
-        // Dedicated approach circle z-band (190..210) above heads and slider balls for osu!stable look & Metal batching.
-        approach.zPosition = 120
+        // Dedicated approach circle z-band (650..1130) strictly above all hit objects & sliders (100..582).
+        approach.zPosition = 550
         approach.setScale(scale * 3)
         approach.isHidden = hideApproach
         addChild(approach)
@@ -316,7 +316,7 @@ final class ObjectNode: SKNode {
                 let tick = SKSpriteNode(texture: res.sliderScorePoint.0, size: res.sliderScorePoint.1)
                 tick.position = convert(path.position(at: e.progress))
                 tick.setScale(scale)
-                tick.zPosition = 0.0008
+                tick.zPosition = 0.4
                 addChild(tick)
                 tickNodes[i] = tick
             case .repeatPoint:
@@ -327,7 +327,7 @@ final class ObjectNode: SKNode {
                 let a = convert(inner), b = arrow.position
                 arrow.zRotation = atan2(a.y - b.y, a.x - b.x)
                 arrow.setScale(scale)
-                arrow.zPosition = 0.0012
+                arrow.zPosition = 0.5
                 arrow.run(pulseAction)
                 addChild(arrow)
                 arrowNodes[i] = arrow
@@ -337,9 +337,9 @@ final class ObjectNode: SKNode {
                 endCircle.colorBlendFactor = 1
                 endCircle.position = convert(path.position(at: e.progress))
                 endCircle.setScale(scale)
-                endCircle.zPosition = 0.0004
+                endCircle.zPosition = 0.2
                 let overlay = SKSpriteNode(texture: res.sliderEndOverlay.0, size: res.sliderEndOverlay.1)
-                overlay.zPosition = 0.0001
+                overlay.zPosition = 0.1
                 endCircle.addChild(overlay)
                 addChild(endCircle)
             }
@@ -350,14 +350,13 @@ final class ObjectNode: SKNode {
         if frames.count > 1 { ball.run(.repeatForever(.animate(with: frames, timePerFrame: 0.05))) }
         ball.setScale(scale)
         ball.isHidden = true
-        // Dedicated slider ball & follow circle z-band (150..170) above note heads, below approach circles.
-        ball.zPosition = 80.0005
+        ball.zPosition = 1.5
         addChild(ball)
         self.ball = ball
 
         let follow = SKSpriteNode(texture: res.sliderFollowTexture, size: CGSize(width: 256 * scale, height: 256 * scale))
         follow.isHidden = true
-        follow.zPosition = 80
+        follow.zPosition = 1.3
         addChild(follow)
         self.follow = follow
     }
@@ -496,11 +495,16 @@ final class ObjectNode: SKNode {
         ctx.setLineCap(.round)
         ctx.setLineJoin(.round)
 
+        // 1. Crisp opaque slider border (matches osu!stable)
+        ctx.setBlendMode(.normal)
         ctx.addPath(cgPath)
-        ctx.setStrokeColor(borderColor.cgColor)
+        ctx.setStrokeColor(borderColor.withAlphaComponent(1.0).cgColor)
         ctx.setLineWidth(borderSize)
         ctx.strokePath()
 
+        // 2. Semi-transparent slider track interior (.copy replaces border pixels inside the track
+        //    so underlying notes & sliders remain clearly visible through the slider body like osu!stable).
+        ctx.setBlendMode(.copy)
         ctx.addPath(cgPath)
         ctx.setStrokeColor(trackColor.cgColor)
         ctx.setLineWidth(trackSize)
@@ -726,7 +730,7 @@ final class SpinnerView: SKNode {
         let background = Assets.sprite("spinner-background")
         background.setScale(unit)
         background.alpha = 0.6
-        background.zPosition = -0.001
+        background.zPosition = 0.0
         addChild(background)
 
         // Direct UV sub-rect cropping instead of SKCropNode avoids offscreen stencil render passes.
@@ -734,12 +738,12 @@ final class SpinnerView: SKNode {
         meter.anchorPoint = CGPoint(x: 0.5, y: 0)
         meter.position = CGPoint(x: 0, y: -meterScaledSize.height / 2)
         meter.size = CGSize(width: meterScaledSize.width, height: 0)
-        meter.zPosition = 0
+        meter.zPosition = 0.1
         meter.isHidden = true
         addChild(meter)
 
         disc.setScale(unit)
-        disc.zPosition = 0.0005
+        disc.zPosition = 0.3
         addChild(disc)
 
         // Newer-style spinner skins: bottom / top (spins) / middle layers, a glow, plus the osu! and rpm pieces.
@@ -753,29 +757,29 @@ final class SpinnerView: SKNode {
                 addChild(node)
                 return node
             }
-            _ = layer("spinner-bottom", z: 0.0004)
-            spinTop = layer("spinner-top", z: 0.0006)
-            middle = layer("spinner-middle", z: 0.0007)
-            middle2 = layer("spinner-middle2", z: 0.0008)
+            _ = layer("spinner-bottom", z: 0.2)
+            spinTop = layer("spinner-top", z: 0.4)
+            middle = layer("spinner-middle", z: 0.5)
+            middle2 = layer("spinner-middle2", z: 0.6)
             middle2?.isHidden = true
-            glow = layer("spinner-glow", z: 0.0009)
+            glow = layer("spinner-glow", z: 0.7)
             glow?.blendMode = .add
             glow?.alpha = 0
-            if let osu = layer("spinner-osu", z: 0.0012) { osu.position = CGPoint(x: 0, y: fieldHeight * 0.3) }
-            if let rpm = layer("spinner-rpm", z: 0.0012) { rpm.position = CGPoint(x: 0, y: -fieldHeight * 0.42) }
+            if let osu = layer("spinner-osu", z: 1.0) { osu.position = CGPoint(x: 0, y: fieldHeight * 0.3) }
+            if let rpm = layer("spinner-rpm", z: 1.0) { rpm.position = CGPoint(x: 0, y: -fieldHeight * 0.42) }
         }
         ring.setScale(unit * 1.7)
-        ring.zPosition = 0.001
+        ring.zPosition = 0.8
         addChild(ring)
 
         spinText.position = CGPoint(x: 0, y: -fieldHeight * 0.38)
         spinText.setScale(unit)
-        spinText.zPosition = 0.002
+        spinText.zPosition = 1.1
         addChild(spinText)
         clearText.position = CGPoint(x: 0, y: fieldHeight * 0.3)
         clearText.setScale(unit)
         clearText.alpha = 0
-        clearText.zPosition = 0.002
+        clearText.zPosition = 1.1
         addChild(clearText)
     }
 
