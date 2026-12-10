@@ -1,6 +1,7 @@
 import UIKit
 import SpriteKit
 import AVFoundation
+import CoreMedia
 
 struct ResultData {
     var map: Beatmap
@@ -13,6 +14,66 @@ struct ResultData {
     var fullCombo: Bool
     var failed: Bool
     var newBest = false
+    var stars: Double? = nil
+    var pp: Double? = nil
+    var fcPP: Double? = nil
+    var bpRank: Int? = nil
+    var date: Double? = nil
+    var replayFile: String? = nil
+    var isReplay = false
+    var isHistorical = false
+    var returnToMenu = false
+}
+
+/// Reusable sprite-glyph row so HUD updates never tear down and reallocate SpriteKit nodes on every hit.
+private final class SpriteNumberRow: SKNode {
+    private let align: SKLabelHorizontalAlignmentMode
+    private var glyphs: [Character: (SKTexture, CGSize)] = [:]
+    private var pool: [SKSpriteNode] = []
+
+    init(prefix: String, scale: CGFloat, align: SKLabelHorizontalAlignmentMode) {
+        self.align = align
+        super.init()
+        for c in "0123456789.,%x" {
+            if let spec = Assets.glyphSpec(c, prefix: prefix, fallbackPrefix: "score") {
+                glyphs[c] = (spec.0, CGSize(width: spec.1.width * scale, height: spec.1.height * scale))
+            }
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    func setText(_ text: String) {
+        var used = 0
+        var x: CGFloat = 0
+        for c in text {
+            guard let spec = glyphs[c] else { continue }
+            let node: SKSpriteNode
+            if used < pool.count {
+                node = pool[used]
+                if node.texture !== spec.0 { node.texture = spec.0 }
+                if node.size != spec.1 { node.size = spec.1 }
+                if node.isHidden { node.isHidden = false }
+            } else {
+                node = SKSpriteNode(texture: spec.0, size: spec.1)
+                addChild(node)
+                pool.append(node)
+            }
+            let w = spec.1.width
+            node.position.x = x + w / 2
+            x += w
+            used += 1
+        }
+        for i in used..<pool.count where !pool[i].isHidden {
+            pool[i].isHidden = true
+        }
+        let shift: CGFloat = align == .left ? 0 : align == .right ? -x : -x / 2
+        if shift != 0 {
+            for i in 0..<used {
+                pool[i].position.x += shift
+            }
+        }
+    }
 }
 
 /// Gameplay. Relax (on by default) hits circles for you when the cursor is on them; without it you tap.
@@ -21,6 +82,10 @@ final class GameScene: SKScene {
 
     let map: Beatmap
     let mods: Mods
+    private let replay: ReplayData?
+    private let replayFile: String?
+    private let returnToMenuAfterReplay: Bool
+    private var isReplay: Bool { replay != nil }
     private let diff: Difficulty
     private let cfg = GameSettings()
     private let hitWindow: HitWindow
@@ -42,26 +107,77 @@ final class GameScene: SKScene {
 
     // Objects
     private var nextObject = 0
+    private var spawnZ: CGFloat = 580
     private var active: [ObjectNode] = []
     private var sliderBreaks = 0
     private var autoIndex = 0
     private var lastCursor = CGPoint.zero
 
-    // Layout
-    private var fieldScale: CGFloat { size.height * 0.8 / 384 * cfg.playfield }
-    private var objectScale: CGFloat { CGFloat(droidScale(cs: diff.cs)) * fieldScale }
-    private var radius: CGFloat { 64 * objectScale }
-    private var stackScale: CGFloat { (1 - 0.7 * (CGFloat(diff.cs) - 5) / 5) / 2 }
+    // Cached layout & session config (eliminates per-frame UserDefaults / Skin lookups)
+    private var fieldScale: CGFloat = 1
+    private var objectScale: CGFloat = 1
+    private var radius: CGFloat = 64
+    private var stackScale: CGFloat = 0.5
+    private var followSpacing: CGFloat = 18
+    private var comboPalette: [UIColor] = []
+    private var objectResources: ObjectResources?
+    private var cachedDim: CGFloat = 0.5
+    private var cachedShowCursor = true
+    private var cachedCursorScale: CGFloat = 1
+    private var cachedCursorTrail = false
+    private var cachedHasCursorMiddle = false
+    private var cachedHasCursorRipple = false
+    private var cachedHasComboBurst = false
+    private var cachedLighting = false
+    private var cachedComboAnim = false
+    private var cachedShowStats = false
+    private var cachedVibrateCircle = false
+    private var cachedVibrateSlider = false
+    private var cachedVibrateSpinner = false
+    private var cachedVibrateIntensity: CGFloat = 1
+    private var particleSpecs: [Int: (SKTexture, CGSize)] = [:]
+    private var lightingSpec: (SKTexture, CGSize)?
+    private var followPointSpec: (SKTexture, CGSize)?
+    private var judgementSpecs: [String: (SKTexture, CGSize)] = [:]
+    private var judgementPool: [SKSpriteNode] = []
+    private var judgementCursor = 0
+    private var particlePool: [SKSpriteNode] = []
+    private var particleCursor = 0
+
+    // Cached actions
+    private lazy var trailFadeAction: SKAction = .sequence([.fadeOut(withDuration: 0.25), .hide()])
+    private lazy var lightingFadeAction: SKAction = .sequence([.fadeOut(withDuration: 0.25), .removeFromParent()])
+    private lazy var comboPopAction: SKAction = .scale(to: 1, duration: 0.12)
+    private lazy var hitGoodAction: SKAction = .sequence([
+        .scale(to: objectScale * 0.85, duration: 0.12),
+        .wait(forDuration: 0.35),
+        .fadeOut(withDuration: 0.25),
+        .hide()
+    ])
+    private lazy var hitMissAction: SKAction = .sequence([
+        .group([.scale(to: objectScale * 0.9, duration: 0.15), .moveBy(x: 0, y: -radius * 0.4, duration: 0.6)]),
+        .fadeOut(withDuration: 0.2),
+        .hide()
+    ])
+    private lazy var particleFadeAction: SKAction = .sequence([.fadeOut(withDuration: 0.4), .hide()])
 
     // HUD
     private let hud = SKNode()
-    private let scoreNode = SKNode(), accuracyNode = SKNode(), comboNode = SKNode()
-    private var healthMask = SKSpriteNode()
+    private var scoreRow: SpriteNumberRow!
+    private var accuracyRow: SpriteNumberRow!
+    private var comboRow: SpriteNumberRow!
+    private var healthFill = SKSpriteNode()
+    private var healthFillBaseTexture: SKTexture?
     private var healthMarker = SKSpriteNode()
     private var healthOrigin = CGPoint.zero
     private var healthFillSize = CGSize.zero
     private var healthNewStyle = false
     private var shownHealth: CGFloat = 1
+    private var lastRenderedHealth: CGFloat = -1
+    private var lastHealthTier = -1
+    private var kiNormalTex: SKTexture?
+    private var kiDangerTex: SKTexture?
+    private var kiDanger2Tex: SKTexture?
     private let progressBar = SKSpriteNode(color: UIColor(white: 1, alpha: 0.6), size: CGSize(width: 1, height: 4))
     private let fpsLabel = SKLabelNode(fontNamed: "Menlo-Bold")
     private let statsLabel = SKLabelNode(fontNamed: "Menlo-Bold")
@@ -69,12 +185,26 @@ final class GameScene: SKScene {
     private var skipButton: SKSpriteNode?
     private var displayedScore = -1, displayedCombo = -1, displayedAccuracy = -1.0
     private var cursorNodes: [SKSpriteNode] = []
+    private var trailPool: [SKSpriteNode] = []
+    private var trailCursor = 0
     private var lastTrail: [Int: CGPoint] = [:]
     private var frames = 0
     private var fpsClock: CFTimeInterval = 0
     private var breakIndex = 0
     private var inBreak = false
     private var backgroundNode: SKSpriteNode?
+    // Background video playback (PC osu!-style)
+    private var videoPlayer: AVPlayer?
+    private var videoNode: SKVideoNode?
+    private var videoTempURL: URL?
+    private var videoDuration: Double = 0
+    private var videoStarted = false
+    private var videoEnded = false
+    private var videoReady = false
+    private var videoShowing = false
+    private var videoSeeking = false
+    private var currentBgAlpha: CGFloat = 0.5
+    private var lastVideoSyncHost: CFTimeInterval = 0
     private var haptics: UIImpactFeedbackGenerator?
 
     private struct FollowPair {
@@ -84,12 +214,26 @@ final class GameScene: SKScene {
     }
     private var followPairs: [FollowPair] = []
     private var followNext = 0
-    /// Gap between follow-point dots (osu! px on screen); small enough to read as a dotted line.
-    private var followSpacing: CGFloat { 18 * fieldScale }
+    private var activeFollowIndices: [Int] = []
 
-    init(size: CGSize, map: Beatmap, mods: Mods) {
+    // Replay recording & playback state
+    private var recordedFrames: [ReplayFrame] = []
+    private var recordedTaps: [ReplayTap] = []
+    private var fingerSlotMap: [ObjectIdentifier: Int] = [:]
+    private var nextFingerSlot = 0
+    private var lastRecordedFrameTime: Double = -1e9
+    private var lastRecordedCursors: [ReplayCursor] = []
+    private var replayFrameIndex = 0
+    private var replayTapIndex = 0
+    private let replayTokens: [NSObject] = (0..<16).map { _ in NSObject() }
+
+    init(size: CGSize, map: Beatmap, mods: Mods, replay: ReplayData? = nil,
+         replayFile: String? = nil, returnToMenu: Bool = false) {
         self.map = map
         self.mods = mods
+        self.replay = replay
+        self.replayFile = replayFile
+        self.returnToMenuAfterReplay = returnToMenu
         diff = Difficulty(map: map, mods: mods)
         hitWindow = HitWindow(od: Double(diff.od))
         score = Score(difficulty: diff, mods: mods)
@@ -106,11 +250,48 @@ final class GameScene: SKScene {
     override func didMove(to view: SKView) {
         backgroundColor = .black
         view.isMultipleTouchEnabled = true
+        // Enable SpriteKit draw-call batching and 120Hz ProMotion frame pacing.
+        view.ignoresSiblingOrder = true
+        view.shouldCullNonVisibleNodes = true
+        let maxFPS = view.window?.windowScene?.screen.maximumFramesPerSecond ?? UIScreen.main.maximumFramesPerSecond
+        view.preferredFramesPerSecond = max(60, maxFPS)
+
         Assets.beatmapFolder = Settings.shared.bool("beatmapSkin") ? map.folder : nil
         Sounds.shared.beatmapFolder = Settings.shared.bool("beatmapSkin") ? map.folder : nil
         MusicPlayer.shared.halt()
-        if cfg.vibrateCircle || cfg.vibrateSlider || cfg.vibrateSpinner {
+
+        // Cache layout constants & settings once per gameplay session.
+        let playfield = cfg.playfield
+        fieldScale = size.height * 0.8 / 384 * playfield
+        objectScale = CGFloat(droidScale(cs: diff.cs)) * fieldScale
+        radius = 64 * objectScale
+        stackScale = (1 - 0.7 * (CGFloat(diff.cs) - 5) / 5) / 2
+        followSpacing = 18 * fieldScale
+
+        cachedDim = cfg.dim
+        currentBgAlpha = 1 - cachedDim
+        cachedShowCursor = cfg.showCursor
+        cachedCursorScale = cfg.cursorScale
+        cachedCursorTrail = Settings.shared.bool("cursortrail") && Assets.hasCustom("cursortrail")
+        cachedHasCursorMiddle = Assets.hasCustom("cursormiddle")
+        cachedHasCursorRipple = Assets.hasCustom("cursor-ripple")
+        cachedHasComboBurst = Assets.hasCustom("comboburst")
+        cachedLighting = cfg.lighting
+        cachedComboAnim = cfg.comboAnim
+        cachedShowStats = cfg.showStats
+        cachedVibrateCircle = cfg.vibrateCircle
+        cachedVibrateSlider = cfg.vibrateSlider
+        cachedVibrateSpinner = cfg.vibrateSpinner
+        cachedVibrateIntensity = cfg.vibrateIntensity
+
+        comboPalette = cfg.customColors
+            ?? (!map.colors.isEmpty ? map.colors : (!Skin.config.comboColors.isEmpty ? Skin.config.comboColors
+                : [UIColor(red: 0, green: 0.79, blue: 0, alpha: 1), UIColor(red: 0.07, green: 0.49, blue: 1, alpha: 1),
+                   UIColor(red: 0.95, green: 0.09, blue: 0.22, alpha: 1), UIColor(red: 1, green: 0.75, blue: 0, alpha: 1)]))
+
+        if cachedVibrateCircle || cachedVibrateSlider || cachedVibrateSpinner {
             haptics = UIImpactFeedbackGenerator(style: .light)
+            haptics?.prepare()
         }
 
         if let url = BeatmapFiles.background(map.background, in: map.folder),
@@ -120,42 +301,53 @@ final class GameScene: SKScene {
             let s = cfg.keepAspect ? min(sx, sy) : max(sx, sy)
             bg.size = CGSize(width: image.size.width * s, height: image.size.height * s)
             bg.position = CGPoint(x: size.width / 2, y: size.height / 2)
-            bg.alpha = 1 - cfg.dim
+            currentBgAlpha = 1 - cachedDim
+            bg.alpha = currentBgAlpha
             bg.zPosition = -100
             addChild(bg)
             backgroundNode = bg
         }
         if cfg.border {
-            // Like the Android client: the whole screen frame, scaled down by the playfield size.
-            let w = size.width * cfg.playfield, h = size.height * cfg.playfield
-            let rect = CGRect(x: size.width / 2 - w / 2, y: size.height / 2 - h / 2, width: w, height: h)
-            let border = SKShapeNode(rect: rect)
-            let brightness = 1 - cfg.dim
-            border.strokeColor = UIColor(white: 1, alpha: 0.2 + 0.6 * brightness)
-            border.lineWidth = max(2, 5 * cfg.playfield)
-            border.zPosition = -50
-            addChild(border)
+            // 4 batched sprite strips instead of an unbatched SKShapeNode.
+            let w = size.width * playfield, h = size.height * playfield
+            let thickness = max(2, 5 * playfield)
+            let brightness = 1 - cachedDim
+            let borderColor = UIColor(white: 1, alpha: 0.2 + 0.6 * brightness)
+            let cx = size.width / 2, cy = size.height / 2
+            let edges: [(CGSize, CGPoint)] = [
+                (CGSize(width: w + thickness, height: thickness), CGPoint(x: cx, y: cy + h / 2)),
+                (CGSize(width: w + thickness, height: thickness), CGPoint(x: cx, y: cy - h / 2)),
+                (CGSize(width: thickness, height: h), CGPoint(x: cx - w / 2, y: cy)),
+                (CGSize(width: thickness, height: h), CGPoint(x: cx + w / 2, y: cy))
+            ]
+            for (edgeSize, pos) in edges {
+                let edge = SKSpriteNode(color: borderColor, size: edgeSize)
+                edge.position = pos
+                edge.zPosition = -50
+                addChild(edge)
+            }
         }
         buildHUD()
 
-        loadingLabel.text = "Loading..."
+        loadingLabel.text = L10n.t("加载中...", "Loading...")
         loadingLabel.fontSize = 36
         loadingLabel.position = CGPoint(x: size.width / 2, y: size.height / 2)
-        loadingLabel.zPosition = 900
+        loadingLabel.zPosition = 1900
         addChild(loadingLabel)
 
         let audio = BeatmapFiles.audio(map.audioFile, in: map.folder) ?? map.folder.appendingPathComponent(map.audioFile)
         Task { [weak self] in
             let url = await AudioLoader.playable(audio)
             guard let self else { return }
-            self.begin(audioURL: url)
+            await self.begin(audioURL: url)
         }
     }
 
-    private func begin(audioURL: URL?) {
+    @MainActor
+    private func begin(audioURL: URL?) async {
         guard state == .loading else { return }
         guard let audioURL, let p = try? AVAudioPlayer(contentsOf: audioURL) else {
-            loadingLabel.text = "This song's audio could not be played.\nTap to go back."
+            loadingLabel.text = L10n.t("无法播放此歌曲音频。\n点击屏幕返回。", "This song's audio could not be played.\nTap to go back.")
             loadingLabel.numberOfLines = 0
             loadingLabel.preferredMaxLayoutWidth = size.width * 0.8
             state = .finished
@@ -166,54 +358,400 @@ final class GameScene: SKScene {
         p.prepareToPlay()
         p.rate = Float(mods.rate)
         player = p
-        loadingLabel.removeFromParent()
 
-        var names = ["hitcircle", "hitcircleoverlay", "approachcircle", "sliderfollowcircle", "sliderendcircle",
-                     "sliderendcircleoverlay", "sliderscorepoint", "reversearrow", "cursor",
-                     "hit300", "hit100", "hit50", "hit0", "lighting", "followpoint"] + Assets.frameNames("sliderb")
-        names += (0...9).flatMap { ["\(Skin.config.hitCirclePrefix)-\($0)", "\(Skin.config.scorePrefix)-\($0)"] }
-        SKTexture.preload(names.filter(Assets.exists).map(Assets.texture)) {}
+        // Pre-resolve shared textures and sprite specs before gameplay starts.
+        objectResources = ObjectResources.build(cfg: cfg)
+        followPointSpec = Assets.textureAndSize("followpoint")
+        if cachedLighting { lightingSpec = Assets.textureAndSize("lighting") }
+        for result in [50, 100, 300] {
+            let name = "particle\(result)"
+            if Assets.hasCustom(name) {
+                particleSpecs[result] = (Assets.texture(name), Assets.nativeSize(name))
+            }
+        }
+
+        for jName in ["hit300", "hit300g", "hit300k", "hit100", "hit100k", "hit50", "hit0"] where Assets.exists(jName) {
+            judgementSpecs[jName] = Assets.textureAndSize(jName)
+        }
+        let defaultJSpec = judgementSpecs["hit300"] ?? Assets.textureAndSize("hit300")
+        judgementPool.reserveCapacity(32)
+        for _ in 0..<32 {
+            let sprite = SKSpriteNode(texture: defaultJSpec.0, size: defaultJSpec.1)
+            sprite.zPosition = 1260
+            sprite.isHidden = true
+            addChild(sprite)
+            judgementPool.append(sprite)
+        }
+
+        let defaultPSpec = particleSpecs[300] ?? particleSpecs[100] ?? particleSpecs[50] ?? Assets.textureAndSize("particle300")
+        particlePool.reserveCapacity(90)
+        for _ in 0..<90 {
+            let dot = SKSpriteNode(texture: defaultPSpec.0, size: defaultPSpec.1)
+            dot.zPosition = 1230
+            dot.isHidden = true
+            addChild(dot)
+            particlePool.append(dot)
+        }
+
+        // Pre-allocate cursor trail ring buffer so 120Hz cursor movement allocates zero nodes.
+        if cachedCursorTrail {
+            let spec = Assets.textureAndSize("cursortrail")
+            trailPool.reserveCapacity(48)
+            for _ in 0..<48 {
+                let dot = SKSpriteNode(texture: spec.0, size: spec.1)
+                dot.setScale(cachedCursorScale)
+                dot.zPosition = 1780
+                dot.isHidden = true
+                addChild(dot)
+                trailPool.append(dot)
+            }
+        }
+
+        var names = ["hitcircle", "hitcircleoverlay", "sliderstartcircle", "sliderstartcircleoverlay",
+                     "approachcircle", "sliderfollowcircle", "sliderendcircle", "sliderendcircleoverlay",
+                     "sliderscorepoint", "reversearrow", "cursor", "cursormiddle", "cursortrail", "cursor-ripple",
+                     "hit300", "hit300g", "hit300k", "hit100", "hit100k", "hit50", "hit0",
+                     "lighting", "followpoint", "particle300", "particle100", "particle50",
+                     "comboburst", "play-skip", "play-warningarrow", "section-pass", "section-fail"]
+            + Assets.frameNames("sliderb")
+        names += (0...9).flatMap {
+            ["\(Skin.config.hitCirclePrefix)-\($0)", "default-\($0)", "\(Skin.config.scorePrefix)-\($0)", "score-\($0)"]
+        }
+        names += ["\(Skin.config.scorePrefix)-dot", "\(Skin.config.scorePrefix)-percent", "\(Skin.config.scorePrefix)-x",
+                  "score-dot", "score-percent", "score-x"]
+        let texturesToPreload = names.filter(Assets.exists).map(Assets.texture)
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            if texturesToPreload.isEmpty { cont.resume(); return }
+            SKTexture.preload(texturesToPreload) { cont.resume() }
+        }
+
+        // Pre-build follow pairs before frame 1 so the first frame never hitches.
+        buildFollowPairs()
+
+        // Pre-decode all hit sounds used by this beatmap into RAM buffers before gameplay starts.
+        Sounds.shared.preload(collectBeatmapSounds())
+
+        // Prepare beatmap background video (if present and playable on iOS).
+        await prepareBackgroundVideo()
+
+        loadingLabel.removeFromParent()
 
         let setOffset = Double(Library.sets.first { $0.folder == map.folder.lastPathComponent }?.offset ?? 0)
         latency = AVAudioSession.sharedInstance().outputLatency * 1000 + cfg.offset + setOffset
-        leadIn = max(1500, Difficulty(map: map, mods: mods).preempt - (map.objects.first?.time ?? 0) + 500)
+        leadIn = max(1500, diff.preempt - (map.objects.first?.time ?? 0) + 500)
         startHost = CACurrentMediaTime()
         fpsClock = startHost
         state = .playing
-        Sounds.shared.preload(["normal-hitnormal", "soft-hitnormal", "drum-hitnormal", "combobreak",
-                               "normal-slidertick", "normal-sliderslide", "failsound", "sectionpass", "sectionfail"])
+
         NotificationCenter.default.addObserver(self, selector: #selector(pauseGame),
                                                name: UIApplication.willResignActiveNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(pauseGame),
                                                name: AVAudioSession.interruptionNotification, object: nil)
     }
 
+    private func collectBeatmapSounds() -> [String] {
+        var set: Set<String> = [
+            "combobreak", "failsound", "sectionpass", "sectionfail", "spinnerbonus", "comboburst",
+            "hit300g", "hit300k", "hit100k"
+        ]
+        for bank in ["normal", "soft", "drum"] {
+            for what in ["hitnormal", "hitwhistle", "hitfinish", "hitclap", "slidertick", "sliderslide"] {
+                set.insert("\(bank)-\(what)")
+            }
+        }
+        for object in map.objects {
+            let tp = map.timingPoint(at: object.time + 5)
+            var normal = object.normalBank
+            if normal == 0 { normal = tp?.sampleSet ?? 0 }
+            if normal == 0 { normal = map.defaultSampleSet }
+            var addition = object.additionBank
+            if addition == 0 { addition = normal }
+            let index = object.sampleIndex > 0 ? object.sampleIndex : (tp?.sampleIndex ?? 0)
+            guard index > 1 else { continue }
+            set.insert("\(bankName(normal))-hitnormal\(index)")
+            let sounds = object.edgeSounds.isEmpty ? [object.hitSound] : object.edgeSounds
+            for s in sounds {
+                if s & 2 != 0 { set.insert("\(bankName(addition))-hitwhistle\(index)") }
+                if s & 4 != 0 { set.insert("\(bankName(addition))-hitfinish\(index)") }
+                if s & 8 != 0 { set.insert("\(bankName(addition))-hitclap\(index)") }
+            }
+        }
+        return Array(set)
+    }
+
     override func willMove(from view: SKView) {
         player?.stop()
+        cleanupBackgroundVideo()
         Sounds.shared.stopLoop()
         NotificationCenter.default.removeObserver(self)
         Assets.beatmapFolder = nil
         Sounds.shared.beatmapFolder = nil
     }
 
+    // MARK: background video
+
+    private func resolveVideoURL(named rawName: String, in folder: URL) -> URL? {
+        let direct = folder.appendingPathComponent(rawName)
+        if FileManager.default.fileExists(atPath: direct.path) { return direct }
+        let target = rawName.lowercased()
+        let targetLast = (rawName as NSString).lastPathComponent.lowercased()
+        guard let enumerator = FileManager.default.enumerator(
+            at: folder,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else { return nil }
+        let basePath = folder.standardizedFileURL.path
+        var fallbackMatch: URL?
+        for case let fileURL as URL in enumerator {
+            let stdPath = fileURL.standardizedFileURL.path
+            let rel = stdPath.hasPrefix(basePath + "/")
+                ? String(stdPath.dropFirst(basePath.count + 1)).lowercased()
+                : fileURL.lastPathComponent.lowercased()
+            if rel == target { return fileURL }
+            if fallbackMatch == nil && fileURL.lastPathComponent.lowercased() == targetLast {
+                fallbackMatch = fileURL
+            }
+        }
+        return fallbackMatch
+    }
+
+    /// Many osu! beatmaps name H.264 MP4 videos with an ".avi" extension.
+    /// iOS AVURLAsset resolves symlinks back to ".avi" and refuses to open them, so use a
+    /// zero-copy APFS hard link with an ".mp4" extension (falling back to a temp copy).
+    private func playableVideoURL(from sourceURL: URL) -> (url: URL, tempURL: URL?) {
+        let ext = sourceURL.pathExtension.lowercased()
+        if ["mp4", "m4v", "mov"].contains(ext) {
+            return (sourceURL, nil)
+        }
+        guard let handle = try? FileHandle(forReadingFrom: sourceURL) else {
+            return (sourceURL, nil)
+        }
+        let header = handle.readData(ofLength: 16)
+        handle.closeFile()
+        let bytes = [UInt8](header)
+        if bytes.count >= 8,
+           bytes[4] == 0x66, bytes[5] == 0x74, bytes[6] == 0x79, bytes[7] == 0x70 {
+            let tmp = FileManager.default.temporaryDirectory
+                .appendingPathComponent("osurelax_vid_\(UUID().uuidString).mp4")
+            try? FileManager.default.removeItem(at: tmp)
+            do {
+                try FileManager.default.linkItem(at: sourceURL, to: tmp)
+                return (tmp, tmp)
+            } catch {
+                do {
+                    try FileManager.default.copyItem(at: sourceURL, to: tmp)
+                    return (tmp, tmp)
+                } catch {
+                    return (sourceURL, nil)
+                }
+            }
+        }
+        return (sourceURL, nil)
+    }
+
+    @MainActor
+    private func prepareBackgroundVideo() async {
+        let enabled = UserDefaults.standard.object(forKey: "backgroundVideo") as? Bool ?? true
+        guard enabled, cachedDim < 0.99, let videoName = map.videoFile,
+              let sourceURL = resolveVideoURL(named: videoName, in: map.folder) else { return }
+
+        let resolved = playableVideoURL(from: sourceURL)
+        let asset = AVURLAsset(url: resolved.url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+
+        let playable: Bool
+        let durSec: Double
+        let naturalSize: CGSize
+
+        if #available(iOS 15.0, *) {
+            do {
+                let (isPlayable, duration, tracks) = try await asset.load(.isPlayable, .duration, .tracks)
+                playable = isPlayable
+                durSec = CMTimeGetSeconds(duration)
+                if let track = tracks.first(where: { $0.mediaType == .video }) {
+                    let (rawSize, transform) = try await track.load(.naturalSize, .preferredTransform)
+                    let rect = rawSize.applying(transform)
+                    naturalSize = CGSize(width: max(1, abs(rect.width)), height: max(1, abs(rect.height)))
+                } else {
+                    naturalSize = .zero
+                }
+            } catch {
+                if let tmp = resolved.tempURL { try? FileManager.default.removeItem(at: tmp) }
+                return
+            }
+        } else {
+            playable = asset.isPlayable
+            durSec = CMTimeGetSeconds(asset.duration)
+            if let track = asset.tracks(withMediaType: .video).first {
+                let rect = track.naturalSize.applying(track.preferredTransform)
+                naturalSize = CGSize(width: max(1, abs(rect.width)), height: max(1, abs(rect.height)))
+            } else {
+                naturalSize = .zero
+            }
+        }
+
+        guard playable, durSec.isFinite, durSec > 0.1, naturalSize.width > 1, naturalSize.height > 1 else {
+            if let tmp = resolved.tempURL { try? FileManager.default.removeItem(at: tmp) }
+            return
+        }
+
+        let item = AVPlayerItem(asset: asset)
+        item.preferredForwardBufferDuration = 1.0
+        for playerTrack in item.tracks where playerTrack.assetTrack?.mediaType == .audio {
+            playerTrack.isEnabled = false
+        }
+        let avPlayer = AVPlayer(playerItem: item)
+        avPlayer.isMuted = true
+        avPlayer.volume = 0
+        avPlayer.actionAtItemEnd = .pause
+        avPlayer.automaticallyWaitsToMinimizeStalling = false
+
+        let node = SKVideoNode(avPlayer: avPlayer)
+        let sx = size.width / naturalSize.width
+        let sy = size.height / naturalSize.height
+        let s = cfg.keepAspect ? min(sx, sy) : max(sx, sy)
+        node.size = CGSize(width: naturalSize.width * s, height: naturalSize.height * s)
+        node.position = CGPoint(x: size.width / 2, y: size.height / 2)
+        node.zPosition = -95
+        node.alpha = 0
+        addChild(node)
+
+        videoTempURL = resolved.tempURL
+        videoPlayer = avPlayer
+        videoNode = node
+        videoDuration = durSec
+        videoReady = true
+    }
+
+    private func setVideoVisible(_ visible: Bool) {
+        videoShowing = visible
+        videoNode?.alpha = visible ? currentBgAlpha : 0
+        backgroundNode?.isHidden = visible
+        if !visible {
+            backgroundNode?.alpha = currentBgAlpha
+        }
+    }
+
+    private func updateBackgroundVideo(now: Double, forceSeek: Bool = false) {
+        guard videoReady, let vp = videoPlayer, let vn = videoNode else { return }
+        let targetSec = (now - map.videoOffset) / 1000.0
+        if targetSec < 0 {
+            if videoStarted {
+                vn.pause()
+                vp.pause()
+                videoStarted = false
+                videoSeeking = false
+            }
+            if videoShowing || vn.alpha > 0 { setVideoVisible(false) }
+            return
+        }
+        if targetSec >= videoDuration - 0.05 {
+            if !videoEnded {
+                videoEnded = true
+                videoStarted = false
+                videoSeeking = false
+                vn.pause()
+                vp.pause()
+                setVideoVisible(false)
+            }
+            return
+        }
+        videoEnded = false
+        let desiredRate = Float(mods.rate)
+        let host = CACurrentMediaTime()
+        if !videoStarted || forceSeek {
+            videoStarted = true
+            videoSeeking = true
+            lastVideoSyncHost = host
+            let target = CMTimeMakeWithSeconds(targetSec, preferredTimescale: 600)
+            let tol = CMTimeMakeWithSeconds(0.05, preferredTimescale: 600)
+            vp.seek(to: target, toleranceBefore: tol, toleranceAfter: tol) { [weak self] _ in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.videoSeeking = false
+                    guard self.state == .playing, self.videoStarted, !self.videoEnded else { return }
+                    self.videoNode?.play()
+                    self.videoPlayer?.playImmediately(atRate: Float(self.mods.rate))
+                    self.setVideoVisible(true)
+                }
+            }
+            return
+        }
+        if !videoSeeking {
+            if !videoShowing {
+                setVideoVisible(true)
+            } else if abs(vn.alpha - currentBgAlpha) > 0.005 {
+                vn.alpha = currentBgAlpha
+            }
+            if host - lastVideoSyncHost >= 0.5 {
+                lastVideoSyncHost = host
+                let currentSec = CMTimeGetSeconds(vp.currentTime())
+                if currentSec.isFinite, abs(currentSec - targetSec) > 0.25 {
+                    videoSeeking = true
+                    let target = CMTimeMakeWithSeconds(targetSec, preferredTimescale: 600)
+                    let tol = CMTimeMakeWithSeconds(0.08, preferredTimescale: 600)
+                    vp.seek(to: target, toleranceBefore: tol, toleranceAfter: tol) { [weak self] _ in
+                        DispatchQueue.main.async {
+                            guard let self else { return }
+                            self.videoSeeking = false
+                            guard self.state == .playing, self.videoStarted, !self.videoEnded else { return }
+                            self.videoPlayer?.playImmediately(atRate: Float(self.mods.rate))
+                        }
+                    }
+                } else if abs(vp.rate - desiredRate) > 0.01 {
+                    vp.playImmediately(atRate: desiredRate)
+                }
+            }
+        }
+    }
+
+    private func cleanupBackgroundVideo() {
+        videoNode?.pause()
+        videoPlayer?.pause()
+        videoPlayer?.replaceCurrentItem(with: nil)
+        videoPlayer = nil
+        videoNode?.removeFromParent()
+        videoNode = nil
+        videoReady = false
+        videoStarted = false
+        videoEnded = false
+        videoSeeking = false
+        setVideoVisible(false)
+        if let tmp = videoTempURL {
+            try? FileManager.default.removeItem(at: tmp)
+            videoTempURL = nil
+        }
+    }
+
     private func buildHUD() {
-        hud.zPosition = 500
+        hud.zPosition = 1500
         addChild(hud)
         buildHealthBar()
 
-        scoreNode.position = CGPoint(x: size.width - 14, y: size.height - 36)
-        accuracyNode.position = CGPoint(x: size.width - 14, y: size.height - 80)
-        comboNode.position = CGPoint(x: 14, y: 40)
-        [scoreNode, accuracyNode, comboNode].forEach { hud.addChild($0) }
+        let prefix = Skin.config.scorePrefix
+        scoreRow = SpriteNumberRow(prefix: prefix, scale: 0.85, align: .right)
+        scoreRow.position = CGPoint(x: size.width - 14, y: size.height - 36)
+        scoreRow.zPosition = 1
+
+        accuracyRow = SpriteNumberRow(prefix: prefix, scale: 0.55, align: .right)
+        accuracyRow.position = CGPoint(x: size.width - 14, y: size.height - 80)
+        accuracyRow.zPosition = 1
+
+        comboRow = SpriteNumberRow(prefix: prefix, scale: 1.1, align: .left)
+        comboRow.position = CGPoint(x: 14, y: 40)
+        comboRow.zPosition = 1
+
+        [scoreRow!, accuracyRow!, comboRow!].forEach { hud.addChild($0) }
 
         progressBar.anchorPoint = CGPoint(x: 0, y: 1)
         progressBar.position = CGPoint(x: 0, y: size.height)
         progressBar.size.width = 1
+        progressBar.zPosition = 1
         hud.addChild(progressBar)
 
         for label in [fpsLabel, statsLabel] {
             label.fontSize = 18
             label.fontColor = UIColor(white: 1, alpha: 0.8)
+            label.zPosition = 1
             hud.addChild(label)
         }
         fpsLabel.horizontalAlignmentMode = .left
@@ -221,7 +759,7 @@ final class GameScene: SKScene {
         fpsLabel.isHidden = !cfg.showFPS
         statsLabel.horizontalAlignmentMode = .right
         statsLabel.position = CGPoint(x: size.width - 14, y: size.height - 108)
-        statsLabel.isHidden = !cfg.showStats
+        statsLabel.isHidden = !cachedShowStats
 
         let pause = SKLabelNode(fontNamed: "Menlo-Bold")
         pause.text = "II"
@@ -229,37 +767,54 @@ final class GameScene: SKScene {
         pause.fontSize = 30
         pause.position = CGPoint(x: size.width / 2, y: size.height - 40)
         pause.alpha = 0.5
+        pause.zPosition = 2
         hud.addChild(pause)
 
+        if isReplay {
+            let badge = SKLabelNode(fontNamed: "Menlo-Bold")
+            badge.text = "REPLAY"
+            badge.fontSize = 16
+            badge.fontColor = UIColor(red: 0.45, green: 0.88, blue: 1.0, alpha: 0.9)
+            badge.position = CGPoint(x: size.width / 2, y: size.height - 64)
+            badge.zPosition = 2
+            hud.addChild(badge)
+        }
+
         // "Hide in-game UI" hides everything except the pause button, so you can still pause.
-        for child in hud.children where child !== pause { child.isHidden = cfg.hideUI }
+        if cfg.hideUI {
+            for child in hud.children where child !== pause { child.isHidden = true }
+        }
         refreshHUD(force: true)
     }
 
-    /// Health bar placed like HUDHealthBar.kt: fill inset in the background, cropped from the right.
+    /// Health bar placed like HUDHealthBar.kt: cropped via UV sub-rect (no SKCropNode offscreen pass).
     private func buildHealthBar() {
         let bg = Assets.nativeSprite("scorebar-bg")
         bg.anchorPoint = CGPoint(x: 0, y: 1)
         bg.position = CGPoint(x: 0, y: size.height)
+        bg.zPosition = 0
         hud.addChild(bg)
         healthBackground = bg
 
         healthNewStyle = Assets.hasCustom("scorebar-marker")
         let name = Assets.frameNames("scorebar-colour", separator: "-").first
             ?? Assets.frameNames("scorebar-colour").first ?? "scorebar-colour"
-        let fill = Assets.nativeSprite(name)
-        fill.anchorPoint = CGPoint(x: 0, y: 1)
-        healthFillSize = fill.size
+        let baseTex = Assets.texture(name)
+        healthFillBaseTexture = baseTex
+        healthFillSize = Assets.nativeSize(name)
         healthOrigin = healthNewStyle ? CGPoint(x: 12, y: -12.48) : CGPoint(x: 4.8, y: -16)
 
-        let crop = SKCropNode()
-        crop.position = healthOrigin
-        crop.zPosition = 0.1
-        healthMask = SKSpriteNode(color: .white, size: fill.size)
-        healthMask.anchorPoint = CGPoint(x: 0, y: 1)
-        crop.maskNode = healthMask
-        crop.addChild(fill)
-        bg.addChild(crop)
+        healthFill = SKSpriteNode(texture: baseTex, size: healthFillSize)
+        healthFill.anchorPoint = CGPoint(x: 0, y: 1)
+        healthFill.position = healthOrigin
+        healthFill.zPosition = 0.1
+        bg.addChild(healthFill)
+
+        if !healthNewStyle {
+            if Assets.exists("scorebar-ki") { kiNormalTex = Assets.texture("scorebar-ki") }
+            if Assets.exists("scorebar-kidanger") { kiDangerTex = Assets.texture("scorebar-kidanger") }
+            if Assets.exists("scorebar-kidanger2") { kiDanger2Tex = Assets.texture("scorebar-kidanger2") }
+        }
 
         healthMarker = Assets.nativeSprite(healthNewStyle ? "scorebar-marker" : "scorebar-ki")
         healthMarker.zPosition = 0.2
@@ -271,12 +826,24 @@ final class GameScene: SKScene {
     private func updateHealthBar(immediately: Bool = false) {
         let target = CGFloat(max(0, min(1, health.value)))
         shownHealth = immediately ? target : shownHealth + (target - shownHealth) * 0.25
-        healthMask.size.width = max(0.01, healthFillSize.width * shownHealth)
-        healthMarker.position = CGPoint(x: healthOrigin.x + healthFillSize.width * shownHealth,
-                                        y: healthOrigin.y - healthFillSize.height / 2)
+        if immediately || abs(shownHealth - lastRenderedHealth) > 0.001 {
+            lastRenderedHealth = shownHealth
+            let clamped = max(0.001, min(1, shownHealth))
+            if let base = healthFillBaseTexture {
+                healthFill.texture = SKTexture(rect: CGRect(x: 0, y: 0, width: clamped, height: 1), in: base)
+            }
+            healthFill.size = CGSize(width: healthFillSize.width * clamped, height: healthFillSize.height)
+            healthMarker.position = CGPoint(x: healthOrigin.x + healthFillSize.width * shownHealth,
+                                            y: healthOrigin.y - healthFillSize.height / 2)
+        }
         if !healthNewStyle {
-            let name = health.value < 0.2 ? "scorebar-kidanger2" : health.value < 0.5 ? "scorebar-kidanger" : "scorebar-ki"
-            if Assets.exists(name) { healthMarker.texture = Assets.texture(name) }
+            let tier = health.value < 0.2 ? 2 : health.value < 0.5 ? 1 : 0
+            if tier != lastHealthTier {
+                lastHealthTier = tier
+                let tex = tier == 2 ? (kiDanger2Tex ?? kiNormalTex)
+                        : tier == 1 ? (kiDangerTex ?? kiNormalTex) : kiNormalTex
+                if let tex { healthMarker.texture = tex }
+            }
         }
     }
 
@@ -289,7 +856,14 @@ final class GameScene: SKScene {
 
     private func converter(for object: HitObject) -> (CGPoint) -> CGPoint {
         let offset = CGFloat(object.stackHeight) * -6.4 * stackScale
-        return { [unowned self] p in self.toScreen(CGPoint(x: p.x + offset, y: p.y + offset)) }
+        let hardRock = mods.has(.hardRock)
+        let fScale = fieldScale
+        let halfW = size.width / 2, halfH = size.height / 2
+        return { p in
+            let px = p.x + offset
+            let py = hardRock ? 384 - (p.y + offset) : (p.y + offset)
+            return CGPoint(x: halfW + (px - 256) * fScale, y: halfH - (py - 192) * fScale)
+        }
     }
 
     // MARK: time
@@ -341,25 +915,68 @@ final class GameScene: SKScene {
         updateFollowPoints(now)
         updateComboBurst()
         processBreaks(now)
+        updateBackgroundVideo(now: now)
 
         if !inBreak, now > (map.objects.first?.time ?? 0) - 500 { health.drain(ms: dt) }
 
-        let virtual = mods.has(.auto) ? autoCursor(now) : nil
-        for tap in input.consumeTaps() where !mods.relaxLike { manualTap(tap.position, now: now) }
+        let positions: [CGPoint]
+        let downs: [CGPoint]
+        let activeDownCursors: [(ObjectIdentifier, CGPoint)]
+        let relax = mods.relaxLike
+
+        if let replay {
+            _ = input.consumeTaps()
+            while replayTapIndex < replay.taps.count, replay.taps[replayTapIndex].t <= now {
+                let tap = replay.taps[replayTapIndex]
+                replayTapIndex += 1
+                if !relax { manualTap(fromReplayCoord(tap.x, tap.y), now: tap.t) }
+            }
+            let sample = sampleReplayCursors(replay, at: now)
+            positions = sample.map(\.position)
+            var dPos: [CGPoint] = []
+            var dCursors: [(ObjectIdentifier, CGPoint)] = []
+            dPos.reserveCapacity(sample.count)
+            dCursors.reserveCapacity(sample.count)
+            for item in sample where item.isDown {
+                dPos.append(item.position)
+                dCursors.append((item.id, item.position))
+            }
+            downs = dPos
+            activeDownCursors = dCursors
+        } else {
+            let virtual = mods.has(.auto) ? autoCursor(now) : nil
+            let taps = input.consumeTaps()
+            if !mods.has(.auto) {
+                for tap in taps {
+                    let (rx, ry) = toReplayCoord(tap.position)
+                    recordedTaps.append(ReplayTap(t: now, x: rx, y: ry))
+                }
+                recordReplayFrameIfNeeded(now: now)
+            }
+            for tap in taps where !relax { manualTap(tap.position, now: now) }
+
+            // Snapshot cursor positions once per frame instead of allocating per active object.
+            positions = cursorPositions(virtual)
+            downs = downPositions(virtual)
+            activeDownCursors = input.cursors.compactMap { $0.value.isDown ? ($0.key, $0.value.position) : nil }
+        }
 
         var i = 0
+        var earlierUnjudged = false
         while i < active.count {
             let node = active[i]
-            if step(node, now: now, virtual: virtual) {
+            if step(node, now: now, positions: positions, downs: downs,
+                    activeDownCursors: activeDownCursors, relax: relax, isUnlocked: !earlierUnjudged) {
                 node.finish(hit: node.hits > 0 || node.headJudged)
                 active.remove(at: i)
             } else {
+                if !node.headJudged && !node.object.isSpinner { earlierUnjudged = true }
                 node.refresh(now: now)
                 i += 1
             }
         }
         updateSlideSound()
-        updateCursors(virtual)
+        updateCursors(downs)
         refreshHUD()
         if fails() { startFail(); return }
         updateSkip(now)
@@ -372,22 +989,43 @@ final class GameScene: SKScene {
 
     private func spawn(_ now: Double) {
         let preempt = diff.preempt
+        let hidden = mods.has(.hidden)
+        let palette = comboPalette
+        let paletteCount = max(1, palette.count)
+        let res = objectResources
         while nextObject < map.objects.count, map.objects[nextObject].time - preempt <= now {
             let object = map.objects[nextObject]
-            let palette: [UIColor] = cfg.customColors
-                ?? (!map.colors.isEmpty ? map.colors : (!Skin.config.comboColors.isEmpty ? Skin.config.comboColors
-                    : [UIColor(red: 0, green: 0.79, blue: 0, alpha: 1), UIColor(red: 0.07, green: 0.49, blue: 1, alpha: 1),
-                       UIColor(red: 0.95, green: 0.09, blue: 0.22, alpha: 1), UIColor(red: 1, green: 0.75, blue: 0, alpha: 1)]))
-            let node = ObjectNode(object: object, color: palette[object.comboColor % palette.count],
-                                  scale: objectScale, preempt: preempt, hiddenMod: mods.has(.hidden),
+            let node = ObjectNode(object: object, color: palette[object.comboColor % paletteCount],
+                                  scale: objectScale, preempt: preempt, hiddenMod: hidden,
                                   firstObject: nextObject == 0, cfg: cfg, fieldHeight: size.height,
-                                  convert: converter(for: object))
-            node.zPosition = 100 - CGFloat(nextObject % 5000) * 0.01
+                                  convert: converter(for: object), resources: res)
+            node.zPosition = allocateObjectZ()
             node.alpha = 0
             addChild(node)
             active.append(node)
             nextObject += 1
         }
+    }
+
+    /// Assigns strictly decreasing integer zPositions (step = 2.0) inside [100, 580] so earlier objects
+    /// always render above later ones with zero SpriteKit float/depth quantization collisions.
+    private func allocateObjectZ() -> CGFloat {
+        if spawnZ < 102 {
+            var maxAlive: CGFloat = spawnZ
+            for case let obj as ObjectNode in children {
+                if obj.zPosition > maxAlive { maxAlive = obj.zPosition }
+            }
+            let shift = 580 - maxAlive
+            if shift > 0 {
+                for case let obj as ObjectNode in children {
+                    obj.zPosition += shift
+                }
+                spawnZ += shift
+            }
+        }
+        let z = spawnZ
+        spawnZ -= 2
+        return z
     }
 
     // MARK: follow points
@@ -396,64 +1034,85 @@ final class GameScene: SKScene {
     /// two objects touch. Timing follows the usual rule: each dot fades in 800 ms before the moment the player passes it.
     private func buildFollowPairs() {
         let objects = map.objects
-        guard objects.count > 1 else { return }
+        guard objects.count > 1 else { followNext = Int.max; return }
+        followPairs.removeAll(keepingCapacity: true)
+        followPairs.reserveCapacity(objects.count - 1)
         let spacing = followSpacing
+        let spec = followPointSpec ?? Assets.textureAndSize("followpoint")
         for i in 0..<(objects.count - 1) {
             let a = objects[i], b = objects[i + 1]
-            if a.isSpinner || b.isSpinner || b.comboNumber == 1 { followPairs.append(FollowPair(from: .zero, to: .zero, start: 0, duration: 0, count: 0)); continue }
+            if a.isSpinner || b.isSpinner || b.comboNumber == 1 {
+                followPairs.append(FollowPair(from: .zero, to: .zero, start: 0, duration: 0, count: 0))
+                continue
+            }
             let from = converter(for: a)(a.endPosition), to = converter(for: b)(b.position)
             let distance = hypot(to.x - from.x, to.y - from.y)
-            let lead = radius
-            let usable = distance - 2 * lead
-            let count = distance <= 2 * radius ? 0 : Int(usable / spacing)
-            followPairs.append(FollowPair(from: from, to: to, start: a.endTime, duration: max(1, b.time - a.endTime), count: max(0, count)))
+            let usable = distance - 2 * radius
+            let count = max(0, distance <= 2 * radius ? 0 : Int(usable / spacing))
+            var dots: [SKSpriteNode] = []
+            if count > 0 {
+                let dx = to.x - from.x, dy = to.y - from.y
+                let ux = dx / distance, uy = dy / distance
+                let lead = radius + (distance - 2 * radius - CGFloat(count - 1) * spacing) / 2
+                let angle = atan2(dy, dx)
+                dots.reserveCapacity(count)
+                for k in 0..<count {
+                    let dot = SKSpriteNode(texture: spec.0, size: spec.1)
+                    dot.setScale(1.6)
+                    let d = lead + CGFloat(k) * spacing
+                    dot.position = CGPoint(x: from.x + ux * d, y: from.y + uy * d)
+                    dot.zRotation = angle
+                    dot.zPosition = 50
+                    dot.alpha = 0
+                    dot.isHidden = true
+                    addChild(dot)
+                    dots.append(dot)
+                }
+            }
+            followPairs.append(FollowPair(from: from, to: to, start: a.endTime, duration: max(1, b.time - a.endTime), count: count, dots: dots))
         }
     }
 
     private func updateFollowPoints(_ now: Double) {
-        if followPairs.isEmpty && followNext == 0 { buildFollowPairs(); if followPairs.isEmpty { followNext = Int.max; return } }
-        // Create pairs whose first dot is about to appear.
+        if followNext == Int.max { return }
         while followNext < followPairs.count, followPairs[followNext].start - 800 <= now {
-            var pair = followPairs[followNext]
-            if pair.count > 0 {
-                let dx = pair.to.x - pair.from.x, dy = pair.to.y - pair.from.y
-                let distance = hypot(dx, dy)
-                let ux = dx / distance, uy = dy / distance
-                let spacing = followSpacing
-                let lead = radius + (distance - 2 * radius - CGFloat(pair.count - 1) * spacing) / 2
-                for k in 0..<pair.count {
-                    let dot = Assets.sprite("followpoint")
-                    dot.setScale(dot.xScale * 1.6)
-                    let d = lead + CGFloat(k) * spacing
-                    dot.position = CGPoint(x: pair.from.x + ux * d, y: pair.from.y + uy * d)
-                    dot.zRotation = atan2(dy, dx)
-                    dot.zPosition = 50
-                    dot.alpha = 0
-                    addChild(dot)
-                    pair.dots.append(dot)
-                }
+            if followPairs[followNext].count > 0 {
+                activeFollowIndices.append(followNext)
             }
-            pair.made = true
-            followPairs[followNext] = pair
+            followPairs[followNext].made = true
             followNext += 1
         }
-        // Update live pairs (the few most recent ones).
-        var i = max(0, followNext - 12)
-        while i < followNext {
-            let pair = followPairs[i]
-            if pair.made, !pair.dots.isEmpty {
-                var alive = false
-                for (k, dot) in pair.dots.enumerated() {
-                    let fraction = Double(k + 1) / Double(pair.count + 1)
-                    let out = pair.start + fraction * pair.duration
-                    let t = now - (out - 800)
-                    if now > out + 200 { dot.alpha = 0; continue }
-                    alive = true
-                    dot.alpha = CGFloat(t < 0 ? 0 : t < 400 ? t / 400 : now < out ? 1 : 1 - (now - out) / 200)
+        var idx = 0
+        while idx < activeFollowIndices.count {
+            let pairIndex = activeFollowIndices[idx]
+            let pair = followPairs[pairIndex]
+            var alive = false
+            for (k, dot) in pair.dots.enumerated() {
+                let fraction = Double(k + 1) / Double(pair.count + 1)
+                let out = pair.start + fraction * pair.duration
+                let t = now - (out - 800)
+                if now > out + 200 {
+                    if !dot.isHidden { dot.isHidden = true; dot.alpha = 0 }
+                    continue
                 }
-                if !alive { pair.dots.forEach { $0.removeFromParent() }; followPairs[i].dots = [] }
+                alive = true
+                let a = CGFloat(t < 0 ? 0 : t < 400 ? t / 400 : now < out ? 1 : 1 - (now - out) / 200)
+                if a <= 0.001 {
+                    if !dot.isHidden { dot.isHidden = true }
+                } else {
+                    if dot.isHidden { dot.isHidden = false }
+                    dot.alpha = a
+                }
             }
-            i += 1
+            if !alive {
+                for dot in pair.dots where !dot.isHidden {
+                    dot.isHidden = true
+                    dot.alpha = 0
+                }
+                activeFollowIndices.remove(at: idx)
+            } else {
+                idx += 1
+            }
         }
     }
 
@@ -468,7 +1127,9 @@ final class GameScene: SKScene {
             breakIndex += 1; inBreak = false; breakIconShown = false
             hideArrows()
             healthBackground?.alpha = 1
-            backgroundNode?.alpha = 1 - cfg.dim
+            currentBgAlpha = 1 - cachedDim
+            backgroundNode?.alpha = currentBgAlpha
+            if videoShowing { videoNode?.alpha = currentBgAlpha }
         }
         guard breakIndex < map.breaks.count else { return }
         let b = map.breaks[breakIndex]
@@ -477,7 +1138,7 @@ final class GameScene: SKScene {
         let length = b.end - b.start
         // The health bar is hidden for the whole break and returns when play resumes.
         healthBackground?.alpha = 0
-        let base = 1 - cfg.dim
+        let base = 1 - cachedDim
         let bright = min(1, base + 0.3)
         // Brighten when the break starts, then ease back to the set brightness before play resumes.
         let fadeIn = min(500, length / 3), fadeOut = min(1000, length / 2)
@@ -486,14 +1147,16 @@ final class GameScene: SKScene {
         else if now > b.end - fadeOut { level = CGFloat((b.end - now) / max(1, fadeOut)) }
         else { level = 1 }
         level = max(0, min(1, level))
-        backgroundNode?.alpha = base + (bright - base) * level
+        currentBgAlpha = base + (bright - base) * level
+        backgroundNode?.alpha = currentBgAlpha
+        if videoShowing { videoNode?.alpha = currentBgAlpha }
 
         if length > 2000, !breakIconShown, now >= b.start + length / 2 {
             breakIconShown = true
             let pass = health.value >= 0.5
             let icon = Assets.sprite(pass ? "section-pass" : "section-fail")
             icon.position = CGPoint(x: size.width / 2, y: size.height / 2)
-            icon.zPosition = 400
+            icon.zPosition = 1350
             icon.alpha = 0
             addChild(icon)
             icon.run(.sequence([.fadeIn(withDuration: 0.3), .wait(forDuration: 1.0), .fadeOut(withDuration: 0.3), .removeFromParent()]))
@@ -502,15 +1165,14 @@ final class GameScene: SKScene {
         // Warning arrows flash during the last second so the player knows play is about to resume.
         if length >= 1500, now >= b.end - 1000 {
             if arrowNodes.isEmpty {
-                // Four arrows, one in each corner, all pointing in toward the playfield.
                 for side in [-1, 1] {
                     for row in [0.2, 0.8] {
                         let arrow = Assets.nativeSprite("play-warningarrow")
-                        let fit = min(1, size.width * 0.12 / arrow.size.width)
+                        let fit = min(1, size.width * 0.12 / max(1, arrow.size.width))
                         arrow.setScale(fit)
                         arrow.xScale = (side < 0 ? 1 : -1) * abs(arrow.xScale)
                         arrow.position = CGPoint(x: size.width / 2 + CGFloat(side) * size.width * 0.385, y: size.height * CGFloat(row))
-                        arrow.zPosition = 350
+                        arrow.zPosition = 1300
                         arrow.alpha = 0
                         addChild(arrow)
                         arrowNodes.append(arrow)
@@ -574,54 +1236,62 @@ final class GameScene: SKScene {
     }
 
     private func isOver(_ p: CGPoint, radius: CGFloat, positions: [CGPoint]) -> Bool {
-        positions.contains { hypot($0.x - p.x, $0.y - p.y) <= radius }
+        let r2 = radius * radius
+        for c in positions {
+            let dx = c.x - p.x, dy = c.y - p.y
+            if dx * dx + dy * dy <= r2 { return true }
+        }
+        return false
     }
 
-    private func updateCursors(_ virtual: CGPoint?) {
-        guard cfg.showCursor else { return }
-        let down = downPositions(virtual)
+    private func updateCursors(_ down: [CGPoint]) {
+        guard cachedShowCursor else { return }
         while cursorNodes.count < down.count {
             let node = Assets.sprite("cursor")
-            node.setScale(cfg.cursorScale)
-            node.zPosition = 800
-            if Assets.hasCustom("cursormiddle") {
+            node.setScale(cachedCursorScale)
+            node.zPosition = 1800
+            if cachedHasCursorMiddle {
                 let middle = Assets.sprite("cursormiddle")
-                middle.zPosition = 0.01
+                middle.zPosition = 0.5
                 node.addChild(middle)
             }
             addChild(node)
             cursorNodes.append(node)
         }
         for (i, node) in cursorNodes.enumerated() {
-            node.isHidden = i >= down.count
+            let shouldHide = i >= down.count
+            if node.isHidden != shouldHide { node.isHidden = shouldHide }
             guard i < down.count else { lastTrail[i] = nil; continue }
             let target = down[i]
-            if lastTrail[i] == nil, Assets.hasCustom("cursor-ripple") {
+            if lastTrail[i] == nil, cachedHasCursorRipple {
                 let ripple = Assets.sprite("cursor-ripple")
                 ripple.position = target
-                ripple.zPosition = 790
-                ripple.setScale(cfg.cursorScale * 0.5)
+                ripple.zPosition = 1790
+                ripple.setScale(cachedCursorScale * 0.5)
                 ripple.alpha = 0.8
                 addChild(ripple)
-                ripple.run(.sequence([.group([.scale(to: cfg.cursorScale * 1.4, duration: 0.3),
+                ripple.run(.sequence([.group([.scale(to: cachedCursorScale * 1.4, duration: 0.3),
                                               .fadeOut(withDuration: 0.3)]), .removeFromParent()]))
             }
-            if Settings.shared.bool("cursortrail"), Assets.hasCustom("cursortrail") {
+            if cachedCursorTrail, !trailPool.isEmpty {
                 let from = lastTrail[i] ?? target
                 let distance = hypot(target.x - from.x, target.y - from.y)
-                if distance > 10 {
-                    let steps = min(6, Int(distance / 10))
+                if distance > 12 {
+                    let steps = min(4, Int(distance / 12))
                     for k in 1...steps {
                         let t = CGFloat(k) / CGFloat(steps)
-                        let dot = Assets.sprite("cursortrail")
+                        let dot = trailPool[trailCursor]
+                        trailCursor = (trailCursor + 1) % trailPool.count
+                        dot.removeAllActions()
                         dot.position = CGPoint(x: from.x + (target.x - from.x) * t, y: from.y + (target.y - from.y) * t)
-                        dot.setScale(cfg.cursorScale)
-                        dot.zPosition = 780
-                        addChild(dot)
-                        dot.run(.sequence([.fadeOut(withDuration: 0.25), .removeFromParent()]))
+                        dot.alpha = 1
+                        dot.isHidden = false
+                        dot.run(trailFadeAction)
                     }
                     lastTrail[i] = target
-                } else if lastTrail[i] == nil { lastTrail[i] = target }
+                } else if lastTrail[i] == nil {
+                    lastTrail[i] = target
+                }
             } else {
                 lastTrail[i] = target
             }
@@ -629,40 +1299,130 @@ final class GameScene: SKScene {
         }
     }
 
-    // MARK: hit logic
+    // MARK: replay recording & sampling
 
-    /// True when every earlier object has had its head judged, so this one may be hit (note lock).
-    private func unlocked(_ node: ObjectNode) -> Bool {
-        for other in active {
-            if other === node { return true }
-            if !other.headJudged && !other.object.isSpinner { return false }
-        }
-        return true
+    private func toReplayCoord(_ screenPoint: CGPoint) -> (Float, Float) {
+        let s = max(0.001, fieldScale)
+        return (Float((screenPoint.x - size.width / 2) / s),
+                Float((screenPoint.y - size.height / 2) / s))
     }
 
+    private func fromReplayCoord(_ rx: Float, _ ry: Float) -> CGPoint {
+        CGPoint(x: size.width / 2 + CGFloat(rx) * fieldScale,
+                y: size.height / 2 + CGFloat(ry) * fieldScale)
+    }
+
+    private func recordReplayFrameIfNeeded(now: Double) {
+        let cursorCount = input.cursors.count
+        if cursorCount == 0 && lastRecordedCursors.isEmpty { return }
+        if fingerSlotMap.count > 64 {
+            for key in fingerSlotMap.keys where input.cursors[key] == nil {
+                fingerSlotMap.removeValue(forKey: key)
+            }
+        }
+        var current: [ReplayCursor] = []
+        current.reserveCapacity(cursorCount)
+        let s = max(0.001, fieldScale)
+        let halfW = size.width / 2, halfH = size.height / 2
+        for (oid, cursor) in input.cursors {
+            let slot: Int
+            if let existing = fingerSlotMap[oid] {
+                slot = existing
+            } else {
+                slot = nextFingerSlot
+                nextFingerSlot += 1
+                fingerSlotMap[oid] = slot
+            }
+            let rx = Float((cursor.position.x - halfW) / s)
+            let ry = Float((cursor.position.y - halfH) / s)
+            current.append(ReplayCursor(id: slot, x: rx, y: ry, down: cursor.isDown))
+        }
+        if current.count > 1 {
+            current.sort { $0.id < $1.id }
+        }
+
+        var shouldRecord = false
+        if current.count != lastRecordedCursors.count {
+            shouldRecord = true
+        } else if !current.isEmpty {
+            for (a, b) in zip(current, lastRecordedCursors) {
+                if a.id != b.id || a.down != b.down {
+                    shouldRecord = true
+                    break
+                }
+                let dx = a.x - b.x, dy = a.y - b.y
+                if dx * dx + dy * dy >= 2.25 {
+                    shouldRecord = true
+                    break
+                }
+            }
+            if !shouldRecord && (now - lastRecordedFrameTime >= 16) {
+                shouldRecord = true
+            }
+        }
+        guard shouldRecord else { return }
+        recordedFrames.append(ReplayFrame(t: now, cursors: current))
+        lastRecordedCursors = current
+        lastRecordedFrameTime = now
+    }
+
+    private func sampleReplayCursors(_ replay: ReplayData, at now: Double) -> [(id: ObjectIdentifier, position: CGPoint, isDown: Bool)] {
+        let frames = replay.frames
+        guard !frames.isEmpty, now >= frames[0].t else { return [] }
+        while replayFrameIndex + 1 < frames.count, frames[replayFrameIndex + 1].t <= now {
+            replayFrameIndex += 1
+        }
+        let curr = frames[replayFrameIndex]
+        let next = (replayFrameIndex + 1 < frames.count) ? frames[replayFrameIndex + 1] : nil
+        let interpAlpha: Float
+        if let next {
+            let gap = next.t - curr.t
+            interpAlpha = (gap > 0.5 && gap < 120) ? Float(max(0, min(1, (now - curr.t) / gap))) : 0
+        } else {
+            interpAlpha = 0
+        }
+        var out: [(ObjectIdentifier, CGPoint, Bool)] = []
+        out.reserveCapacity(curr.cursors.count)
+        for c in curr.cursors {
+            var x = c.x, y = c.y
+            if interpAlpha > 0, let n = next?.cursors.first(where: { $0.id == c.id }) {
+                x += (n.x - x) * interpAlpha
+                y += (n.y - y) * interpAlpha
+            }
+            let token = replayTokens[abs(c.id) % replayTokens.count]
+            out.append((ObjectIdentifier(token), fromReplayCoord(x, y), c.down))
+        }
+        return out
+    }
+
+    // MARK: hit logic
+
     private func manualTap(_ p: CGPoint, now: Double) {
+        let r2 = radius * radius
         for node in active where !node.object.isSpinner && !node.headJudged {
-            guard unlocked(node) else { return }
-            guard hypot(node.headPosition.x - p.x, node.headPosition.y - p.y) <= radius else { continue }
-            let offset = now - node.object.time
-            guard abs(offset) <= hitWindow.meh else { return }
-            node.pendingResult = hitWindow.result(for: offset)
+            let dx = node.headPosition.x - p.x, dy = node.headPosition.y - p.y
+            if dx * dx + dy * dy <= r2 {
+                let offset = now - node.object.time
+                guard abs(offset) <= hitWindow.meh else { return }
+                node.pendingResult = hitWindow.result(for: offset)
+                return
+            }
+            // Note lock: first unjudged non-spinner object blocks taps on later objects.
             return
         }
     }
 
     /// Advances one object. Returns true when it is finished and should be removed.
-    private func step(_ node: ObjectNode, now: Double, virtual: CGPoint?) -> Bool {
+    private func step(_ node: ObjectNode, now: Double, positions: [CGPoint], downs: [CGPoint],
+                      activeDownCursors: [(ObjectIdentifier, CGPoint)],
+                      relax: Bool, isUnlocked: Bool) -> Bool {
         let object = node.object
-        let positions = cursorPositions(virtual)
-        let downs = downPositions(virtual)
-        let relax = mods.relaxLike
 
         switch object.kind {
         case .circle:
             var result: Int?
             if relax {
-                if now >= object.time, unlocked(node),
+                if now >= object.time, isUnlocked,
                    isOver(node.headPosition, radius: radius, positions: positions) {
                     result = hitWindow.result(for: now - object.time)
                 }
@@ -680,7 +1440,7 @@ final class GameScene: SKScene {
             if !node.headJudged {
                 var hit: Bool?
                 if relax {
-                    if now >= object.time, unlocked(node), isOver(node.headPosition, radius: radius, positions: positions) {
+                    if now >= object.time, isUnlocked, isOver(node.headPosition, radius: radius, positions: positions) {
                         hit = now - object.time <= hitWindow.meh
                     }
                 } else if let result = node.pendingResult {
@@ -695,7 +1455,7 @@ final class GameScene: SKScene {
                         health.sliderPoint(hit: true, value: 30)
                         playHit(object, edge: 0)
                         node.headHit()
-                        vibrate(cfg.vibrateSlider)
+                        vibrate(cachedVibrateSlider)
                         showJudgement(300, at: node.headPosition, small: true)
                     } else {
                         score.breakCombo()
@@ -703,15 +1463,15 @@ final class GameScene: SKScene {
                         health.sliderPoint(hit: false, value: 30)
                         node.headMissed()
                     }
-                    refreshHUD()
                 }
             }
             if now >= object.time {
-                let elapsed = min(now - object.time, Double(spans) * spanDuration)
+                let totalDuration = Double(spans) * spanDuration
+                let elapsed = min(now - object.time, totalDuration)
                 let span = min(spans - 1, Int(elapsed / spanDuration))
                 var progress = elapsed / spanDuration - Double(span)
                 if span % 2 == 1 { progress = 1 - progress }
-                let position = converter(for: object)(path.position(at: progress))
+                let position = node.convert(path.position(at: progress))
                 let reach = node.tracking ? radius * 2 : radius
                 node.tracking = node.headJudged && isOver(position, radius: reach, positions: downs)
                 node.placeBall(at: position)
@@ -724,10 +1484,13 @@ final class GameScene: SKScene {
                         health.sliderPoint(hit: true, value: e.value)
                         if e.kind == .tick {
                             Sounds.shared.play(sliderSound("slidertick", object), volume: 1)
-                        } else {
+                        } else if e.kind == .repeatPoint {
                             playHit(object, edge: e.edge)
+                        } else {
+                            // Keep 36ms lenient tail judgement while deferring completion & tail hitsound to object.endTime
+                            node.tailHit = true
                         }
-                        vibrate(cfg.vibrateSlider)
+                        vibrate(cachedVibrateSlider)
                     } else {
                         score.breakCombo()
                         sliderBreaks += 1
@@ -735,13 +1498,19 @@ final class GameScene: SKScene {
                     }
                     node.eventHandled(node.nextEvent, hit: node.tracking)
                     node.nextEvent += 1
-                    refreshHUD()
                 }
-                if node.headJudged, node.nextEvent == node.events.count {
+                if node.headJudged, node.nextEvent == node.events.count, now >= object.endTime {
+                    // Let the slider ball travel all the way to object.endTime so it lands flush on the slider tail like osu!stable.
+                    let endProgress: Double = (spans % 2 == 1) ? 1.0 : 0.0
+                    let endPos = node.convert(path.position(at: endProgress))
+                    node.placeBall(at: endPos)
+                    if node.tailHit {
+                        playHit(object, edge: spans)
+                    }
                     node.tracking = false
                     let ratio = Double(node.hits) / Double(max(1, node.total))
                     let result = ratio >= 1 ? 300 : ratio >= 0.5 ? 100 : ratio > 0 ? 50 : 0
-                    complete(node, result: result, at: position)
+                    complete(node, result: result, at: endPos)
                     return true
                 }
             }
@@ -756,8 +1525,8 @@ final class GameScene: SKScene {
             if mods.has(.auto) {
                 delta = 0.5
             } else {
-                for (id, c) in input.cursors where c.isDown {
-                    let angle = atan2(c.position.y - center.y, c.position.x - center.x)
+                for (id, pos) in activeDownCursors {
+                    let angle = atan2(pos.y - center.y, pos.x - center.x)
                     if let last = node.lastAngle[id] {
                         var d = angle - last
                         if d > .pi { d -= 2 * .pi }
@@ -766,7 +1535,7 @@ final class GameScene: SKScene {
                     }
                     node.lastAngle[id] = angle
                 }
-                if !input.anyDown { node.lastAngle.removeAll() }
+                if activeDownCursors.isEmpty { node.lastAngle.removeAll() }
             }
             node.spin += abs(delta)
             let rotations = node.spin / (2 * .pi)
@@ -777,7 +1546,7 @@ final class GameScene: SKScene {
                 Sounds.shared.play("spinnerbonus")
             }
             view.update(rotation: delta, progress: rotations / needed, cleared: rotations >= needed)
-            if delta != 0 { vibrate(cfg.vibrateSpinner, throttle: true) }
+            if delta != 0 { vibrate(cachedVibrateSpinner, throttle: true) }
             if now >= end {
                 let ratio = rotations / needed
                 complete(node, result: ratio >= 1 ? 300 : ratio >= 0.9 ? 100 : ratio >= 0.75 ? 50 : 0)
@@ -808,7 +1577,7 @@ final class GameScene: SKScene {
             if !object.isSlider {
                 playHit(object, edge: 0)
                 node.headHit()
-                vibrate(cfg.vibrateCircle)
+                vibrate(cachedVibrateCircle)
             }
         }
         let at = position ?? node.headPosition
@@ -822,19 +1591,18 @@ final class GameScene: SKScene {
             else if result == 100, clean { variant = "hit100k" }
             if variant != "hit\(result)" { Sounds.shared.play(variant) }
         }
-        if object.endsCombo { comboResults.removeAll() }
+        if object.endsCombo { comboResults.removeAll(keepingCapacity: true) }
         showJudgement(result, at: at, sprite: variant)
         if result > 0 { burstParticles(result, at: at) }
-        if cfg.lighting, result > 0 {
-            let light = Assets.sprite("lighting")
+        if cachedLighting, result > 0, let spec = lightingSpec {
+            let light = SKSpriteNode(texture: spec.0, size: spec.1)
             light.blendMode = .add
             light.position = at
             light.setScale(objectScale * 2.5)
-            light.zPosition = 250
+            light.zPosition = 1200
             addChild(light)
-            light.run(.sequence([.fadeOut(withDuration: 0.25), .removeFromParent()]))
+            light.run(lightingFadeAction)
         }
-        refreshHUD()
     }
 
     private var comboResults: [Int] = []
@@ -842,17 +1610,20 @@ final class GameScene: SKScene {
 
     /// Skins can ship particle50/100/300 (a little spray on each hit).
     private func burstParticles(_ result: Int, at p: CGPoint) {
-        let name = "particle\(result)"
-        guard Assets.hasCustom(name) else { return }
+        guard let spec = particleSpecs[result], !particlePool.isEmpty else { return }
         for i in 0..<6 {
-            let dot = Assets.nativeSprite(name)
+            let dot = particlePool[particleCursor]
+            particleCursor = (particleCursor + 1) % particlePool.count
+            dot.removeAllActions()
+            dot.texture = spec.0
+            dot.size = spec.1
             dot.position = p
-            dot.zPosition = 280
-            addChild(dot)
+            dot.alpha = 1
+            dot.isHidden = false
             let angle = CGFloat(i) / 6 * .pi * 2 + CGFloat.random(in: 0...0.5)
             let distance = radius * CGFloat.random(in: 0.7...1.3)
-            dot.run(.sequence([.group([.moveBy(x: cos(angle) * distance, y: sin(angle) * distance, duration: 0.4),
-                                       .fadeOut(withDuration: 0.4)]), .removeFromParent()]))
+            let move = SKAction.moveBy(x: cos(angle) * distance, y: sin(angle) * distance, duration: 0.4)
+            dot.run(SKAction.group([move, particleFadeAction]))
         }
     }
 
@@ -861,11 +1632,12 @@ final class GameScene: SKScene {
         let combo = score.combo
         defer { lastBurstCombo = combo }
         guard combo > lastBurstCombo, combo / 30 > lastBurstCombo / 30, combo >= 30,
-              Assets.hasCustom("comboburst") else { return }
+              cachedHasComboBurst else { return }
         let burst = Assets.nativeSprite("comboburst")
         burst.anchorPoint = CGPoint(x: 0, y: 0)
         burst.position = CGPoint(x: -burst.size.width, y: 0)
-        burst.zPosition = 90
+        // Below hit-object z-band (50..100) so it never splits hit-object draw batching.
+        burst.zPosition = 20
         addChild(burst)
         burst.run(.sequence([.moveTo(x: 0, duration: 0.25), .wait(forDuration: 0.6),
                              .group([.fadeOut(withDuration: 0.4), .moveTo(x: -burst.size.width, duration: 0.4)]),
@@ -874,26 +1646,25 @@ final class GameScene: SKScene {
     }
 
     private func showJudgement(_ result: Int, at p: CGPoint, small: Bool = false, sprite name: String? = nil) {
-        if small { return }
-        let sprite = Assets.sprite(name ?? "hit\(result)")
+        if small || judgementPool.isEmpty { return }
+        let key = name ?? "hit\(result)"
+        let spec = judgementSpecs[key] ?? Assets.textureAndSize(key)
+        let sprite = judgementPool[judgementCursor]
+        judgementCursor = (judgementCursor + 1) % judgementPool.count
+        sprite.removeAllActions()
+        sprite.texture = spec.0
+        sprite.size = spec.1
         sprite.position = CGPoint(x: p.x, y: p.y - radius * 0.1)
-        sprite.zPosition = 300
         sprite.setScale(objectScale * 0.5)
-        addChild(sprite)
-        if result == 0 {
-            sprite.run(.sequence([.group([.scale(to: objectScale * 0.9, duration: 0.15),
-                                          .moveBy(x: 0, y: -radius * 0.4, duration: 0.6)]),
-                                  .fadeOut(withDuration: 0.2), .removeFromParent()]))
-        } else {
-            sprite.run(.sequence([.scale(to: objectScale * 0.85, duration: 0.12),
-                                  .wait(forDuration: 0.35), .fadeOut(withDuration: 0.25), .removeFromParent()]))
-        }
+        sprite.alpha = 1
+        sprite.isHidden = false
+        sprite.run(result == 0 ? hitMissAction : hitGoodAction)
     }
 
     private func vibrate(_ enabled: Bool, throttle: Bool = false) {
         guard enabled, let haptics else { return }
         if throttle, frames % 6 != 0 { return }
-        haptics.impactOccurred(intensity: cfg.vibrateIntensity)
+        haptics.impactOccurred(intensity: cachedVibrateIntensity)
     }
 
     // MARK: sound
@@ -925,9 +1696,9 @@ final class GameScene: SKScene {
             else { Sounds.shared.play(base, volume: volume) }
         }
         play(normal, "hitnormal")
-        for (bit, what) in [(2, "hitwhistle"), (4, "hitfinish"), (8, "hitclap")] where sound & bit != 0 {
-            play(addition, what)
-        }
+        if sound & 2 != 0 { play(addition, "hitwhistle") }
+        if sound & 4 != 0 { play(addition, "hitfinish") }
+        if sound & 8 != 0 { play(addition, "hitclap") }
     }
 
     private func updateSlideSound() {
@@ -941,31 +1712,30 @@ final class GameScene: SKScene {
     // MARK: HUD
 
     private func refreshHUD(force: Bool = false) {
+        var statsChanged = force
         if force || score.total != displayedScore {
             displayedScore = score.total
-            scoreNode.removeAllChildren()
-            scoreNode.addChild(Assets.number(String(format: "%08d", score.total), prefix: Skin.config.scorePrefix,
-                                             scale: 0.85, align: .right))
+            scoreRow.setText(String(format: "%08d", score.total))
+            statsChanged = true
         }
         if force || abs(score.accuracy - displayedAccuracy) > 0.00001 {
             displayedAccuracy = score.accuracy
-            accuracyNode.removeAllChildren()
-            accuracyNode.addChild(Assets.number(String(format: "%.2f%%", score.accuracy * 100),
-                                                prefix: Skin.config.scorePrefix, scale: 0.55, align: .right))
+            accuracyRow.setText(String(format: "%.2f%%", score.accuracy * 100))
+            statsChanged = true
         }
         if force || score.combo != displayedCombo {
             let grew = score.combo > displayedCombo
             displayedCombo = score.combo
-            comboNode.removeAllChildren()
-            let number = Assets.number("\(score.combo)x", prefix: Skin.config.scorePrefix, scale: 1.1, align: .left)
-            comboNode.addChild(number)
-            if cfg.comboAnim, grew {
-                number.setScale(1.25)
-                number.run(.scale(to: 1, duration: 0.12))
+            comboRow.setText("\(score.combo)x")
+            if cachedComboAnim, grew {
+                comboRow.removeAllActions()
+                comboRow.setScale(1.25)
+                comboRow.run(comboPopAction)
             }
+            statsChanged = true
         }
         updateHealthBar()
-        if cfg.showStats {
+        if cachedShowStats, statsChanged {
             statsLabel.text = "300:\(score.n300)  100:\(score.n100)  50:\(score.n50)  X:\(score.misses)"
         }
     }
@@ -980,7 +1750,7 @@ final class GameScene: SKScene {
             skip.name = "skip"
             skip.anchorPoint = CGPoint(x: 1, y: 0)
             skip.position = CGPoint(x: size.width - 10, y: 10)
-            skip.zPosition = 600
+            skip.zPosition = 1600
             skip.setScale(0.8)
             addChild(skip)
             skipButton = skip
@@ -994,6 +1764,7 @@ final class GameScene: SKScene {
         let first = map.objects.first?.time ?? 0
         player?.currentTime = max(0, first - 2500 + latency) / 1000
         lastAudio = -1
+        updateBackgroundVideo(now: songTime(), forceSeek: true)
         skipButton?.removeFromParent()
         skipButton = nil
     }
@@ -1001,7 +1772,7 @@ final class GameScene: SKScene {
     // MARK: fail
 
     private func fails() -> Bool {
-        if mods.has(.auto) { return false }
+        if mods.has(.auto) || isReplay { return false }
         if mods.has(.suddenDeath) && score.misses > 0 { return true }
         if mods.has(.perfect) && (score.misses > 0 || score.n100 + score.n50 > 0 || sliderBreaks > 0) { return true }
         return health.value <= 0 && !mods.has(.noFail)
@@ -1016,7 +1787,7 @@ final class GameScene: SKScene {
         let overlay = SKSpriteNode(color: UIColor(red: 0.5, green: 0, blue: 0, alpha: 1), size: size)
         overlay.position = CGPoint(x: size.width / 2, y: size.height / 2)
         overlay.alpha = 0
-        overlay.zPosition = 700
+        overlay.zPosition = 1700
         overlay.name = "failOverlay"
         addChild(overlay)
         overlay.run(.fadeAlpha(to: 0.5, duration: 1.2))
@@ -1024,10 +1795,13 @@ final class GameScene: SKScene {
 
     private func failAnimation() {
         let t = CACurrentMediaTime() - failStart
-        player?.rate = Float(max(0.3, mods.rate * (1 - t / 1.4)))
+        let slowed = Float(max(0.3, mods.rate * (1 - t / 1.4)))
+        player?.rate = slowed
+        if videoStarted { videoPlayer?.rate = slowed }
         player?.volume = Settings.shared.musicVolume * Float(max(0, 1 - t / 1.8))
         if t > 1.5, state == .failing {
             player?.stop()
+            videoPlayer?.pause()
             state = .failed
             showMenu(title: "Failed", canContinue: false)
         }
@@ -1040,6 +1814,8 @@ final class GameScene: SKScene {
         state = .paused
         pausedAt = CACurrentMediaTime()
         player?.pause()
+        videoNode?.pause()
+        videoPlayer?.pause()
         Sounds.shared.stopLoop()
         Sounds.shared.startLoop("pause-loop", volume: 0.8)
         showMenu(title: nil, canContinue: true)
@@ -1048,7 +1824,7 @@ final class GameScene: SKScene {
     private func showMenu(title: String?, canContinue: Bool) {
         let overlay = SKNode()
         overlay.name = "overlay"
-        overlay.zPosition = 1000
+        overlay.zPosition = 2000
         // Skins can ship pause-overlay / fail-background as full-screen pictures; otherwise the screen is just darkened.
         if let picture = Assets.fullscreen(canContinue ? "pause-overlay" : "fail-background", in: size) {
             picture.zPosition = 0
@@ -1082,6 +1858,7 @@ final class GameScene: SKScene {
         if !audioStarted { startHost += CACurrentMediaTime() - pausedAt }
         if audioStarted { player?.play() }
         lastAudio = -1
+        if videoStarted { updateBackgroundVideo(now: songTime(), forceSeek: true) }
         state = .playing
     }
 
@@ -1091,20 +1868,46 @@ final class GameScene: SKScene {
         guard state == .playing else { return }
         state = .finished
         player?.stop()
+        videoPlayer?.pause()
         Sounds.shared.stopLoop()
         let hiddenLike = mods.has(.hidden)
+        let akatsuki = Profile.performance(
+            map: map, mods: mods,
+            n300: score.n300, n100: score.n100, n50: score.n50,
+            misses: score.misses, maxCombo: score.maxCombo, accuracy: score.accuracy
+        )
+        let resolvedStars: Double? = akatsuki.stars
+        let actualPP = akatsuki.pp
+        let fcPP = Profile.fcPerformance(
+            map: map, mods: mods,
+            n300: score.n300, n100: score.n100, n50: score.n50,
+            misses: score.misses, accuracy: score.accuracy
+        )
+        let key = "\(map.folder.lastPathComponent)/\(map.url.lastPathComponent)"
+        let isFC = score.misses == 0 && sliderBreaks == 0
+        let timestamp = replay?.date ?? Date().timeIntervalSince1970
         var data = ResultData(map: map, mods: mods, score: score.total, accuracy: score.accuracy,
                               maxCombo: score.maxCombo, n300: score.n300, n100: score.n100, n50: score.n50,
                               misses: score.misses, mark: score.mark(hiddenLike: hiddenLike),
-                              fullCombo: score.misses == 0 && sliderBreaks == 0, failed: false)
-        if !mods.has(.auto) {
-            let key = "\(map.folder.lastPathComponent)/\(map.url.lastPathComponent)"
+                              fullCombo: isFC, failed: false,
+                              stars: resolvedStars, pp: actualPP, fcPP: fcPP,
+                              date: timestamp,
+                              replayFile: replayFile, isReplay: isReplay,
+                              returnToMenu: returnToMenuAfterReplay)
+        if !isReplay, !mods.has(.auto) {
+            let savedReplay = ReplayStore.save(ReplayData(
+                mapKey: key, mods: mods, date: timestamp,
+                frames: recordedFrames, taps: recordedTaps
+            ))
+            data.replayFile = savedReplay
+            let displayTitle = "\(map.artistDisplay) - \(map.titleDisplay) [\(map.version)]"
             data.newBest = ScoreStore.add(ScoreRecord(
                 map: key, score: data.score, accuracy: data.accuracy, maxCombo: data.maxCombo, mark: data.mark,
-                mods: mods, date: Date().timeIntervalSince1970,
+                mods: mods, date: timestamp,
                 n300: data.n300, n100: data.n100, n50: data.n50, misses: data.misses,
-                stars: Library.sets.first { $0.folder == map.folder.lastPathComponent }?
-                    .diffs.first { $0.file == map.url.lastPathComponent }?.stars))
+                stars: resolvedStars, pp: actualPP, title: displayTitle,
+                fullCombo: isFC, replayFile: savedReplay))
+            data.bpRank = Profile.bpRank(forMapKey: key)
         }
         Router.shared.showResults(data)
     }
@@ -1112,22 +1915,44 @@ final class GameScene: SKScene {
     // MARK: touches
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        if state == .finished { Router.shared.showSongSelect(); return }
+        if state == .finished {
+            if returnToMenuAfterReplay { Router.shared.showMenu() } else { Router.shared.showSongSelect() }
+            return
+        }
         if let touch = touches.first, state == .paused || state == .failed || state == .playing {
             let names = nodes(at: touch.location(in: self)).compactMap(\.name)
             if state != .playing {
                 if names.contains("pause-continue") { resume() }
-                else if names.contains("pause-retry") { Router.shared.play(map: map, mods: mods) }
-                else if names.contains("pause-back") { Router.shared.showSongSelect() }
+                else if names.contains("pause-retry") {
+                    if let replay {
+                        Router.shared.playReplay(map: map, mods: mods, replay: replay,
+                                                 replayFile: replayFile, returnToMenu: returnToMenuAfterReplay)
+                    } else {
+                        Router.shared.play(map: map, mods: mods)
+                    }
+                }
+                else if names.contains("pause-back") {
+                    if returnToMenuAfterReplay { Router.shared.showMenu() } else { Router.shared.showSongSelect() }
+                }
                 return
             }
             if names.contains("pause") { pauseGame(); return }
             if names.contains("skip") { skipIntro(); return }
         }
+        guard !isReplay else { return }
         input.began(touches, in: self)
     }
 
-    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) { input.moved(touches, in: self) }
-    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) { input.ended(touches, in: self) }
-    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) { input.ended(touches, in: self) }
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard !isReplay else { return }
+        input.moved(touches, in: self)
+    }
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard !isReplay else { return }
+        input.ended(touches, in: self)
+    }
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard !isReplay else { return }
+        input.ended(touches, in: self)
+    }
 }

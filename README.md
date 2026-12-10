@@ -5,7 +5,7 @@ A fully offline port of the osu!droid relax client, made to support iOS devices.
 
 # Download the client here!
 
-**[Releases](https://github.com/soymilkdounai/osu-droid-relax-iOS-Port/releases)** - download the .ipa file here!
+**[Releases](https://github.com/name1essworld/osu-droid-relax-iOS-Port/releases)** - download the .ipa file here!
 
 # How do I install?
 
@@ -38,4 +38,4 @@ You will need a PC, a cable that supports data transfer, and your iOS device.
 
 I sincerely thank whoever sends support and feedback, it means a lot to me :)
 
-This port was made by soymilk (@soymilksekai on TikTok), the original osu!droid relax client was made by PayToUse on GitHub :)
+Port by @soymilksekai on TikTok & @meisukes on X, original APK by PayToUse on GitHub. :)

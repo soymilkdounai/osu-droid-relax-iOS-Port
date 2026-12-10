@@ -1,3 +1,4 @@
+import UIKit
 import SpriteKit
 
 private func darkened(_ c: UIColor, _ f: CGFloat) -> UIColor {
@@ -15,6 +16,77 @@ struct SliderEvent {
     var progress: Double        // position along the path (0 = start, 1 = end)
 }
 
+/// Pre-resolved textures, sizes, and settings shared across all hit objects in a play session.
+/// Avoids repeated UserDefaults, Skin.config, and Assets dictionary lookups whenever circles spawn.
+struct ObjectResources {
+    let hitCircle: (SKTexture, CGSize)
+    let hitCircleOverlay: (SKTexture, CGSize)
+    let sliderStartCircle: (SKTexture, CGSize)
+    let sliderStartOverlay: (SKTexture, CGSize)
+    let approachCircle: (SKTexture, CGSize)
+    let sliderEndCircle: (SKTexture, CGSize)
+    let sliderEndOverlay: (SKTexture, CGSize)
+    let sliderScorePoint: (SKTexture, CGSize)
+    let reverseArrow: (SKTexture, CGSize)
+    let sliderFollowTexture: SKTexture
+    let sliderBallFrames: [SKTexture]
+    let sliderBallSize: CGSize
+    let digits: [(SKTexture, CGSize)?]
+    let sliderBorder: UIColor
+    let sliderTrackOverride: UIColor?
+    let comboAnim: Bool
+    let firstApproach: Bool
+    let snakeIn: Bool
+    let snakeOut: Bool
+    let followAnim: Bool
+    let sliderRenderScale: CGFloat
+
+    static func build(cfg: GameSettings) -> ObjectResources {
+        let skin = Skin.config
+        let hitCircle = Assets.textureAndSize("hitcircle")
+        let hitCircleOverlay = Assets.textureAndSize("hitcircleoverlay")
+        let hasSliderStart = Assets.hasCustom("sliderstartcircle")
+        let sliderStartCircle = hasSliderStart ? Assets.textureAndSize("sliderstartcircle") : hitCircle
+        let sliderStartOverlay = (hasSliderStart && Assets.hasCustom("sliderstartcircleoverlay"))
+            ? Assets.textureAndSize("sliderstartcircleoverlay") : hitCircleOverlay
+
+        let ballFrames = Assets.frames("sliderb")
+        let baseW = Assets.size("sliderb0").width
+        let ratio = (ballFrames.first.map { $0.size().height / max(1, $0.size().width) }) ?? 1
+        let ballSize = CGSize(width: baseW, height: baseW * ratio)
+
+        var digits: [(SKTexture, CGSize)?] = []
+        digits.reserveCapacity(10)
+        for d in 0...9 {
+            digits.append(Assets.glyphSpec(Character(String(d)), prefix: skin.hitCirclePrefix, fallbackPrefix: "default"))
+        }
+
+        return ObjectResources(
+            hitCircle: hitCircle,
+            hitCircleOverlay: hitCircleOverlay,
+            sliderStartCircle: sliderStartCircle,
+            sliderStartOverlay: sliderStartOverlay,
+            approachCircle: Assets.textureAndSize("approachcircle"),
+            sliderEndCircle: Assets.textureAndSize("sliderendcircle"),
+            sliderEndOverlay: Assets.textureAndSize("sliderendcircleoverlay"),
+            sliderScorePoint: Assets.textureAndSize("sliderscorepoint"),
+            reverseArrow: Assets.textureAndSize("reversearrow"),
+            sliderFollowTexture: Assets.texture("sliderfollowcircle"),
+            sliderBallFrames: ballFrames,
+            sliderBallSize: ballSize,
+            digits: digits,
+            sliderBorder: skin.sliderBorder ?? .white,
+            sliderTrackOverride: skin.sliderTrack,
+            comboAnim: cfg.comboAnim,
+            firstApproach: cfg.firstApproach,
+            snakeIn: cfg.snakeIn,
+            snakeOut: cfg.snakeOut,
+            followAnim: cfg.followAnim,
+            sliderRenderScale: min(2.0, UIScreen.main.scale)
+        )
+    }
+}
+
 /// Visuals and per-object state for one hit object.
 final class ObjectNode: SKNode {
     let object: HitObject
@@ -25,18 +97,40 @@ final class ObjectNode: SKNode {
     let convert: (CGPoint) -> CGPoint
 
     let head = SKNode()
-    let approach = Assets.sprite("approachcircle")
+    private let headRing = SKNode()
+    private var headDigits: SKNode?
+    let approach: SKSpriteNode
     var headPosition: CGPoint { head.position }
 
-    // Slider
+    private let snakeIn: Bool
+    private let snakeOut: Bool
+    private let followAnim: Bool
+    private let sliderRenderScale: CGFloat
+    private let fadeInDuration: Double
+    private var lastAlpha: CGFloat = -1
+    private var lastHeadAlpha: CGFloat = -1
+    private var lastBodyAlpha: CGFloat = -1
+    private var lastApproachScale: CGFloat = -1
+    private var approachActive: Bool
+
+    // Slider (rendered as a single anti-aliased vector-stroked sprite so edges stay smooth
+    // and alpha fade-in/out never shows overlapping circle rings)
     private(set) var events: [SliderEvent] = []
     private var path: SliderPath?
     private var spans = 1
     private let body = SKNode()
-    private var borderStamps: [SKSpriteNode] = []
-    private var trackStamps: [SKSpriteNode] = []
-    private var visibleStamps: ClosedRange<Int>?
+    private var bodySprite: SKSpriteNode?
+    private var sliderPolyline: [CGPoint] = []
+    private var sliderCumLengths: [CGFloat] = []
+    private var sliderTotalLength: CGFloat = 0
+    private var sliderBorderSize: CGFloat = 0
+    private var sliderTrackSize: CGFloat = 0
+    private var sliderBorderColor: UIColor = .white
+    private var sliderTrackColor: UIColor = .black
+    private var sliderFullTexture: SKTexture?
+    private var sliderFullRect: CGRect = .zero
     private var drawnRange: (Double, Double) = (-1, -1)
+    private var lastSnakeUpdate: Double = -1e9
     private var ball: SKSpriteNode?
     private var follow: SKSpriteNode?
     private var tickNodes: [Int: SKSpriteNode] = [:]
@@ -44,6 +138,8 @@ final class ObjectNode: SKNode {
     private var followVisible = false
 
     var headJudged = false
+    var tailHit = false
+    private var headWasHit = false
     /// Result of a manual tap on the head, waiting to be processed.
     var pendingResult: Int?
     var hits = 0
@@ -57,14 +153,43 @@ final class ObjectNode: SKNode {
     var lastAngle: [ObjectIdentifier: CGFloat] = [:]
     var bonusSpins = 0
 
+    private static let headRingHitAction: SKAction = {
+        let expand = SKAction.scale(to: 1.4, duration: 0.24)
+        expand.timingMode = .easeOut
+        let fade = SKAction.fadeOut(withDuration: 0.24)
+        fade.timingMode = .easeOut
+        return .group([expand, fade])
+    }()
+    private static let headDigitsHitAction = SKAction.fadeOut(withDuration: 0.06)
+    private static let finishCircleHitAction = SKAction.sequence([.wait(forDuration: 0.24), .removeFromParent()])
+    private static let finishHitAction = SKAction.sequence([.fadeOut(withDuration: 0.2), .removeFromParent()])
+    private static let finishMissAction = SKAction.sequence([.fadeOut(withDuration: 0.12), .removeFromParent()])
+    private static let headMissAction = SKAction.fadeOut(withDuration: 0.1)
+    private static let eventMissAction = SKAction.fadeOut(withDuration: 0.15)
+    private static let followInAction = SKAction.group([.scale(to: 1, duration: 0.15), .fadeIn(withDuration: 0.15)])
+    private static let followOutAction = SKAction.sequence([
+        .group([.scale(to: 0.8, duration: 0.1), .fadeOut(withDuration: 0.1)]),
+        .hide()
+    ])
+
     init(object: HitObject, color: UIColor, scale: CGFloat, preempt: Double, hiddenMod: Bool, firstObject: Bool,
-         cfg: GameSettings, fieldHeight: CGFloat, convert: @escaping (CGPoint) -> CGPoint) {
+         cfg: GameSettings, fieldHeight: CGFloat, convert: @escaping (CGPoint) -> CGPoint,
+         resources: ObjectResources? = nil) {
+        let res = resources ?? ObjectResources.build(cfg: cfg)
         self.object = object
         self.scale = scale
         self.preempt = preempt
         self.hiddenMod = hiddenMod
         self.cfg = cfg
         self.convert = convert
+        self.snakeIn = res.snakeIn
+        self.snakeOut = res.snakeOut
+        self.followAnim = res.followAnim
+        self.sliderRenderScale = res.sliderRenderScale
+        self.fadeInDuration = hiddenMod ? preempt * 0.4 : min(400, preempt * 0.66)
+        self.approach = SKSpriteNode(texture: res.approachCircle.0, size: res.approachCircle.1)
+        let hideApproach = hiddenMod && !(firstObject && res.firstApproach)
+        self.approachActive = !hideApproach
         super.init()
 
         if case let .spinner(end) = object.kind {
@@ -73,68 +198,105 @@ final class ObjectNode: SKNode {
             addChild(view)
             spinner = view
             head.position = view.position
+            approachActive = false
             return
         }
 
         if case let .slider(path, spans, spanDuration, tickInterval) = object.kind {
             self.path = path
             self.spans = spans
-            // The body is a row of pre-rendered discs: snaking just shows or hides sprites, so nothing is re-drawn per frame.
-            let polyline = path.points.map(convert)
-            let borderSize = 122 * scale, trackSize = 112 * scale
-            let borderColor = Skin.config.sliderBorder ?? .white
-            let trackColor = Skin.config.sliderTrack ?? darkened(color, 0.35)
-            let disc = Self.discTexture
-            for point in Self.resample(polyline, spacing: max(2, borderSize * 0.16)) {
-                for (list, size, tint, z) in [(0, borderSize, borderColor, CGFloat(0)), (1, trackSize, trackColor, CGFloat(0.0005))] {
-                    let sprite = SKSpriteNode(texture: disc, size: CGSize(width: size, height: size))
-                    sprite.color = tint
-                    sprite.colorBlendFactor = 1
-                    sprite.position = point
-                    sprite.zPosition = z
-                    sprite.isHidden = true
-                    body.addChild(sprite)
-                    if list == 0 { borderStamps.append(sprite) } else { trackStamps.append(sprite) }
-                }
-            }
+            let rawPolyline = path.points.map(convert)
+            self.sliderPolyline = Self.cleanPolyline(rawPolyline)
+            self.sliderBorderSize = 122 * scale
+            self.sliderTrackSize = 110 * scale
+            self.sliderBorderColor = res.sliderBorder
+            self.sliderTrackColor = (res.sliderTrackOverride ?? darkened(color, 0.35)).withAlphaComponent(0.68)
+            computeArcLengths()
+
+            let sprite = SKSpriteNode()
+            sprite.zPosition = 0
+            body.addChild(sprite)
+            self.bodySprite = sprite
             addChild(body)
-            drawnRange = (-1, -1)
-            buildEvents(path: path, spans: spans, spanDuration: spanDuration, tickInterval: tickInterval, color: color)
+
+            if snakeIn {
+                sprite.isHidden = true
+                drawnRange = (-1, -1)
+            } else {
+                applyFullSliderBody()
+                drawnRange = (0, 1)
+            }
+
+            buildEvents(path: path, spans: spans, spanDuration: spanDuration, tickInterval: tickInterval,
+                        color: color, res: res)
         }
 
-        // Sliders use sliderstartcircle(overlay) when the skin ships them, otherwise the normal hit circle.
-        let sliderHead = object.isSlider && Assets.hasCustom("sliderstartcircle")
-        let circle = Assets.sprite(sliderHead ? "sliderstartcircle" : "hitcircle")
+        let circleSpec = object.isSlider ? res.sliderStartCircle : res.hitCircle
+        let overlaySpec = object.isSlider ? res.sliderStartOverlay : res.hitCircleOverlay
+
+        let circle = SKSpriteNode(texture: circleSpec.0, size: circleSpec.1)
         circle.color = color
         circle.colorBlendFactor = 1
-        head.addChild(circle)
-        let overlay = Assets.sprite(sliderHead && Assets.hasCustom("sliderstartcircleoverlay") ? "sliderstartcircleoverlay" : "hitcircleoverlay")
-        overlay.zPosition = 0.0001
-        head.addChild(overlay)
-        let digits = Assets.number(String(object.comboNumber), prefix: Skin.config.hitCirclePrefix)
-        digits.zPosition = 0.0002
-        if cfg.comboAnim {
-            digits.setScale(1.3)
-            digits.run(.scale(to: 1, duration: min(0.3, preempt / 3)))
-        }
+        headRing.addChild(circle)
+
+        let overlay = SKSpriteNode(texture: overlaySpec.0, size: overlaySpec.1)
+        overlay.zPosition = 0.1
+        headRing.addChild(overlay)
+        head.addChild(headRing)
+
+        let digits = Self.makeComboDigits(object.comboNumber, digits: res.digits)
+        digits.zPosition = 0.2
+        headDigits = digits
         head.addChild(digits)
         head.position = convert(object.position)
         head.setScale(scale)
-        head.zPosition = 0.002
+        // osu!stable layering: keep each object's head directly above its own slider body
+        // (strictly chronological across objects, with generous 2.0 object z-step and translucent slider tracks).
+        head.zPosition = 0.8
         addChild(head)
 
         approach.color = color
         approach.colorBlendFactor = 1
         approach.position = head.position
-        approach.zPosition = 0.004
+        // Dedicated approach circle z-band (650..1130) strictly above all hit objects & sliders (100..582).
+        approach.zPosition = 550
         approach.setScale(scale * 3)
-        if hiddenMod && !(firstObject && cfg.firstApproach) { approach.isHidden = true }
+        approach.isHidden = hideApproach
         addChild(approach)
     }
 
     required init?(coder: NSCoder) { fatalError("not used") }
 
-    private func buildEvents(path: SliderPath, spans: Int, spanDuration: Double, tickInterval: Double, color: UIColor) {
+    private static func makeComboDigits(_ number: Int, digits: [(SKTexture, CGSize)?]) -> SKNode {
+        let node = SKNode()
+        if number >= 0, number < 10 {
+            if let spec = digits[number] {
+                node.addChild(SKSpriteNode(texture: spec.0, size: spec.1))
+            }
+            return node
+        }
+        var n = max(0, number)
+        var list: [Int] = []
+        list.reserveCapacity(4)
+        repeat {
+            list.append(n % 10)
+            n /= 10
+        } while n > 0
+        var x: CGFloat = 0
+        for d in list.reversed() {
+            guard let spec = digits[d] else { continue }
+            let g = SKSpriteNode(texture: spec.0, size: spec.1)
+            g.position.x = x + spec.1.width / 2
+            x += spec.1.width
+            node.addChild(g)
+        }
+        let shift = -x / 2
+        for child in node.children { child.position.x += shift }
+        return node
+    }
+
+    private func buildEvents(path: SliderPath, spans: Int, spanDuration: Double, tickInterval: Double,
+                             color: UIColor, res: ObjectResources) {
         for span in 0..<spans {
             let start = object.time + Double(span) * spanDuration
             var t = tickInterval
@@ -148,157 +310,347 @@ final class ObjectNode: SKNode {
             events += spanEvents.sorted { $0.time < $1.time }
             let last = span == spans - 1
             let endTime = start + spanDuration
-            events.append(SliderEvent(time: last ? max(start, endTime - 36) : endTime,
+            // osu!stable legacy 36ms lenient tail judgement window (clamped to the second half of the last span)
+            events.append(SliderEvent(time: last ? max(start + spanDuration * 0.5, endTime - 36) : endTime,
                                       kind: last ? .end : .repeatPoint, value: 30, edge: span + 1,
                                       progress: span % 2 == 0 ? 1 : 0))
         }
         total = events.count + 1
 
+        let pulseAction = SKAction.repeatForever(.sequence([
+            .scale(to: scale * 1.15, duration: 0.15),
+            .scale(to: scale, duration: 0.15)
+        ]))
+
         for (i, e) in events.enumerated() {
             switch e.kind {
             case .tick:
-                let tick = Assets.sprite("sliderscorepoint")
+                let tick = SKSpriteNode(texture: res.sliderScorePoint.0, size: res.sliderScorePoint.1)
                 tick.position = convert(path.position(at: e.progress))
                 tick.setScale(scale)
-                tick.zPosition = 0.0015
+                tick.zPosition = 0.4
                 addChild(tick)
                 tickNodes[i] = tick
             case .repeatPoint:
-                let arrow = Assets.sprite("reversearrow")
+                let arrow = SKSpriteNode(texture: res.reverseArrow.0, size: res.reverseArrow.1)
                 let end = path.position(at: e.progress)
                 let inner = path.position(at: e.progress == 1 ? 0.97 : 0.03)
                 arrow.position = convert(end)
                 let a = convert(inner), b = arrow.position
                 arrow.zRotation = atan2(a.y - b.y, a.x - b.x)
                 arrow.setScale(scale)
-                arrow.zPosition = 0.0018
-                arrow.run(.repeatForever(.sequence([.scale(to: scale * 1.15, duration: 0.15), .scale(to: scale, duration: 0.15)])))
+                arrow.zPosition = 0.5
+                arrow.run(pulseAction)
                 addChild(arrow)
                 arrowNodes[i] = arrow
             case .end:
-                let endCircle = Assets.sprite("sliderendcircle")
+                let endCircle = SKSpriteNode(texture: res.sliderEndCircle.0, size: res.sliderEndCircle.1)
                 endCircle.color = color
                 endCircle.colorBlendFactor = 1
                 endCircle.position = convert(path.position(at: e.progress))
                 endCircle.setScale(scale)
-                endCircle.zPosition = 0.001
-                let overlay = Assets.sprite("sliderendcircleoverlay")
-                overlay.zPosition = 0.0001
+                endCircle.zPosition = 0.2
+                let overlay = SKSpriteNode(texture: res.sliderEndOverlay.0, size: res.sliderEndOverlay.1)
+                overlay.zPosition = 0.1
                 endCircle.addChild(overlay)
                 addChild(endCircle)
             }
         }
 
-        let frames = Assets.frames("sliderb")
-        let base = Assets.size("sliderb0").width
-        let ratio = (frames.first.map { $0.size().height / max(1, $0.size().width) }) ?? 1
-        let ball = SKSpriteNode(texture: frames.first, size: CGSize(width: base, height: base * ratio))
+        let frames = res.sliderBallFrames
+        let ball = SKSpriteNode(texture: frames.first, size: res.sliderBallSize)
         if frames.count > 1 { ball.run(.repeatForever(.animate(with: frames, timePerFrame: 0.05))) }
         ball.setScale(scale)
         ball.isHidden = true
-        ball.zPosition = 0.0035
+        ball.zPosition = 1.5
         addChild(ball)
         self.ball = ball
 
-        let follow = Assets.sprite("sliderfollowcircle")
-        follow.size = CGSize(width: 256 * scale, height: 256 * scale)
+        let follow = SKSpriteNode(texture: res.sliderFollowTexture, size: CGSize(width: 256 * scale, height: 256 * scale))
         follow.isHidden = true
-        follow.zPosition = 0.003
+        follow.zPosition = 1.3
         addChild(follow)
         self.follow = follow
+    }
+
+    // MARK: slider vector rendering
+
+    private static func cleanPolyline(_ raw: [CGPoint]) -> [CGPoint] {
+        guard let first = raw.first else { return [] }
+        var out: [CGPoint] = [first]
+        out.reserveCapacity(raw.count)
+        for p in raw.dropFirst() {
+            if let last = out.last, hypot(p.x - last.x, p.y - last.y) >= 0.5 {
+                out.append(p)
+            }
+        }
+        if let end = raw.last, let last = out.last, hypot(end.x - last.x, end.y - last.y) > 0.01 {
+            out.append(end)
+        }
+        return out
+    }
+
+    private func computeArcLengths() {
+        sliderCumLengths.removeAll(keepingCapacity: true)
+        sliderCumLengths.reserveCapacity(sliderPolyline.count)
+        guard let first = sliderPolyline.first else {
+            sliderTotalLength = 0
+            return
+        }
+        sliderCumLengths.append(0)
+        var acc: CGFloat = 0
+        var prev = first
+        for p in sliderPolyline.dropFirst() {
+            acc += hypot(p.x - prev.x, p.y - prev.y)
+            sliderCumLengths.append(acc)
+            prev = p
+        }
+        sliderTotalLength = acc
+    }
+
+    private func slicePolyline(from: Double, to: Double) -> [CGPoint] {
+        guard !sliderPolyline.isEmpty else { return [] }
+        if sliderTotalLength <= 0.01 || (from <= 0.001 && to >= 0.999) {
+            return sliderPolyline
+        }
+        let f = CGFloat(max(0, min(1, from)))
+        let t = CGFloat(max(f, min(1, to)))
+        let startDist = f * sliderTotalLength
+        let endDist = t * sliderTotalLength
+        if endDist - startDist <= 0.05 {
+            return [pointAt(distance: startDist)]
+        }
+
+        var result: [CGPoint] = []
+        result.reserveCapacity(sliderPolyline.count)
+        result.append(pointAt(distance: startDist))
+
+        let count = sliderPolyline.count
+        for i in 1..<(count - 1) {
+            let d = sliderCumLengths[i]
+            if d > startDist && d < endDist {
+                result.append(sliderPolyline[i])
+            }
+        }
+        result.append(pointAt(distance: endDist))
+        return result
+    }
+
+    private func pointAt(distance target: CGFloat) -> CGPoint {
+        guard let first = sliderPolyline.first, let last = sliderPolyline.last else { return .zero }
+        if target <= 0 { return first }
+        if target >= sliderTotalLength { return last }
+        var lo = 0, hi = sliderCumLengths.count - 1
+        while lo + 1 < hi {
+            let mid = (lo + hi) >> 1
+            if sliderCumLengths[mid] <= target { lo = mid } else { hi = mid }
+        }
+        let d0 = sliderCumLengths[lo], d1 = sliderCumLengths[hi]
+        let span = d1 - d0
+        guard span > 0.0001 else { return sliderPolyline[lo] }
+        let ratio = (target - d0) / span
+        let a = sliderPolyline[lo], b = sliderPolyline[hi]
+        return CGPoint(x: a.x + (b.x - a.x) * ratio, y: a.y + (b.y - a.y) * ratio)
+    }
+
+    private static func renderSliderTexture(points: [CGPoint], borderSize: CGFloat, trackSize: CGFloat,
+                                            borderColor: UIColor, trackColor: UIColor,
+                                            targetScale: CGFloat, maxPixelSide: CGFloat) -> (SKTexture, CGRect)? {
+        guard let first = points.first else { return nil }
+        var minX = first.x, maxX = first.x, minY = first.y, maxY = first.y
+        for p in points.dropFirst() {
+            if p.x < minX { minX = p.x }
+            if p.x > maxX { maxX = p.x }
+            if p.y < minY { minY = p.y }
+            if p.y > maxY { maxY = p.y }
+        }
+        let pad = borderSize * 0.5 + 3
+        let rect = CGRect(
+            x: floor(minX - pad),
+            y: floor(minY - pad),
+            width: ceil(maxX - minX + pad * 2),
+            height: ceil(maxY - minY + pad * 2)
+        )
+        guard rect.width > 0, rect.height > 0 else { return nil }
+
+        let maxDim = max(rect.width, rect.height)
+        let renderScale = min(targetScale, maxPixelSide / max(1, maxDim))
+        let pixelW = max(1, Int(ceil(rect.width * renderScale)))
+        let pixelH = max(1, Int(ceil(rect.height * renderScale)))
+
+        guard let ctx = CGContext(
+            data: nil,
+            width: pixelW,
+            height: pixelH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+
+        ctx.setShouldAntialias(true)
+        ctx.setAllowsAntialiasing(true)
+        ctx.interpolationQuality = .medium
+        ctx.scaleBy(x: CGFloat(pixelW) / rect.width, y: CGFloat(pixelH) / rect.height)
+        ctx.translateBy(x: -rect.minX, y: -rect.minY)
+
+        let cgPath = CGMutablePath()
+        cgPath.move(to: first)
+        if points.count == 1 {
+            cgPath.addLine(to: CGPoint(x: first.x + 0.01, y: first.y))
+        } else {
+            for p in points.dropFirst() {
+                cgPath.addLine(to: p)
+            }
+        }
+
+        ctx.setLineCap(.round)
+        ctx.setLineJoin(.round)
+
+        // 1. Crisp opaque slider border (matches osu!stable)
+        ctx.setBlendMode(.normal)
+        ctx.addPath(cgPath)
+        ctx.setStrokeColor(borderColor.withAlphaComponent(1.0).cgColor)
+        ctx.setLineWidth(borderSize)
+        ctx.strokePath()
+
+        // 2. Semi-transparent slider track interior (.copy replaces border pixels inside the track
+        //    so underlying notes & sliders remain clearly visible through the slider body like osu!stable).
+        ctx.setBlendMode(.copy)
+        ctx.addPath(cgPath)
+        ctx.setStrokeColor(trackColor.cgColor)
+        ctx.setLineWidth(trackSize)
+        ctx.strokePath()
+
+        guard let cgImage = ctx.makeImage() else { return nil }
+        let tex = SKTexture(cgImage: cgImage)
+        tex.filteringMode = .linear
+        return (tex, rect)
+    }
+
+    private func applyFullSliderBody() {
+        guard let sprite = bodySprite else { return }
+        if sliderFullTexture == nil {
+            if let rendered = Self.renderSliderTexture(
+                points: sliderPolyline,
+                borderSize: sliderBorderSize,
+                trackSize: sliderTrackSize,
+                borderColor: sliderBorderColor,
+                trackColor: sliderTrackColor,
+                targetScale: sliderRenderScale,
+                maxPixelSide: 1024
+            ) {
+                sliderFullTexture = rendered.0
+                sliderFullRect = rendered.1
+            }
+        }
+        guard let tex = sliderFullTexture else {
+            sprite.isHidden = true
+            return
+        }
+        sprite.texture = tex
+        sprite.size = sliderFullRect.size
+        sprite.position = CGPoint(x: sliderFullRect.midX, y: sliderFullRect.midY)
+        sprite.isHidden = false
+    }
+
+    private func applySnakedSliderBody(from: Double, to: Double) {
+        guard let sprite = bodySprite else { return }
+        let sliced = slicePolyline(from: from, to: to)
+        guard let rendered = Self.renderSliderTexture(
+            points: sliced,
+            borderSize: sliderBorderSize,
+            trackSize: sliderTrackSize,
+            borderColor: sliderBorderColor,
+            trackColor: sliderTrackColor,
+            targetScale: min(1.25, sliderRenderScale),
+            maxPixelSide: 512
+        ) else {
+            sprite.isHidden = true
+            return
+        }
+        sprite.texture = rendered.0
+        sprite.size = rendered.1.size
+        sprite.position = CGPoint(x: rendered.1.midX, y: rendered.1.midY)
+        sprite.isHidden = false
     }
 
     // MARK: per-frame
 
     func refresh(now: Double) {
         let t = now - (object.time - preempt)
-        let fadeIn = hiddenMod ? preempt * 0.4 : min(400, preempt * 0.66)
-        alpha = CGFloat(min(1, max(0, t / fadeIn)))
+        let newAlpha = CGFloat(min(1, max(0, t / fadeInDuration)))
+        if abs(newAlpha - lastAlpha) > 0.002 {
+            alpha = newAlpha
+            lastAlpha = newAlpha
+        }
 
         if hiddenMod, !object.isSpinner {
             let fadeOut = preempt * 0.3
-            let factor = t < fadeIn ? 1 : max(0, 1 - (t - fadeIn) / fadeOut)
-            head.alpha = CGFloat(factor)
+            let factor = CGFloat(t < fadeInDuration ? 1 : max(0, 1 - (t - fadeInDuration) / fadeOut))
+            if abs(factor - lastHeadAlpha) > 0.002 {
+                head.alpha = factor
+                lastHeadAlpha = factor
+            }
         }
 
-        let untilHit = object.time - now
-        approach.setScale(scale * (1 + 2 * CGFloat(max(0, untilHit) / preempt)))
-        if untilHit < 0 { approach.isHidden = true }
-
-        if path != nil, !trackStamps.isEmpty {
-            var from = 0.0, to = 1.0
-            if cfg.snakeIn {
-                to = min(1, max(0, t / (preempt * 0.5)))
-            }
-            if cfg.snakeOut, now >= object.time, case let .slider(_, spans, spanDuration, _) = object.kind {
-                let elapsed = min(now - object.time, Double(spans) * spanDuration)
-                let span = min(spans - 1, Int(elapsed / spanDuration))
-                if span == spans - 1 {
-                    var progress = elapsed / spanDuration - Double(span)
-                    if span % 2 == 1 { progress = 1 - progress }
-                    if span % 2 == 0 { from = progress } else { to = progress }
+        if approachActive {
+            let untilHit = object.time - now
+            if untilHit < 0 {
+                approach.isHidden = true
+                approachActive = false
+            } else {
+                let newScale = scale * (1 + 2 * CGFloat(untilHit / preempt))
+                if abs(newScale - lastApproachScale) > 0.001 {
+                    approach.setScale(newScale)
+                    lastApproachScale = newScale
                 }
             }
-            if abs(from - drawnRange.0) > 0.002 || abs(to - drawnRange.1) > 0.002 {
-                drawnRange = (from, to)
-                let last = Double(trackStamps.count - 1)
-                setStamps(Int((from * last).rounded(.down)), Int((to * last).rounded(.up)))
+        }
+
+        if path != nil, bodySprite != nil {
+            if snakeIn || snakeOut {
+                var from = 0.0, to = 1.0
+                if snakeIn {
+                    to = min(1, max(0, t / (preempt * 0.5)))
+                }
+                if snakeOut, now >= object.time, case let .slider(_, spans, spanDuration, _) = object.kind {
+                    let elapsed = min(now - object.time, Double(spans) * spanDuration)
+                    let span = min(spans - 1, Int(elapsed / spanDuration))
+                    if span == spans - 1 {
+                        var progress = elapsed / spanDuration - Double(span)
+                        if span % 2 == 1 { progress = 1 - progress }
+                        if span % 2 == 0 { from = progress } else { to = progress }
+                    }
+                }
+                if from <= 0.002 && to >= 0.998 {
+                    if drawnRange.0 != 0 || drawnRange.1 != 1 {
+                        drawnRange = (0, 1)
+                        applyFullSliderBody()
+                    }
+                } else if newAlpha > 0.01 {
+                    let firstDraw = drawnRange.0 < 0
+                    let deltaChanged = abs(from - drawnRange.0) > 0.015 || abs(to - drawnRange.1) > 0.015
+                    if firstDraw || (deltaChanged && (now - lastSnakeUpdate >= 20)) {
+                        drawnRange = (from, to)
+                        lastSnakeUpdate = now
+                        applySnakedSliderBody(from: from, to: to)
+                    }
+                }
             }
             if hiddenMod, now > object.time {
-                body.alpha = CGFloat(max(0, 1 - (now - object.time) / max(1, object.endTime - object.time)))
+                let bAlpha = CGFloat(max(0, 1 - (now - object.time) / max(1, object.endTime - object.time)))
+                if abs(bAlpha - lastBodyAlpha) > 0.002 {
+                    body.alpha = bAlpha
+                    lastBodyAlpha = bAlpha
+                }
             }
         }
         spinner?.refresh(now: now, start: object.time, end: object.endTime)
     }
 
-    private func setStamps(_ lo: Int, _ hi: Int) {
-        let old = visibleStamps
-        let new = lo <= hi ? lo...hi : nil
-        let from = min(old?.lowerBound ?? lo, lo), to = max(old?.upperBound ?? hi, hi)
-        guard from <= to else { return }
-        for i in max(0, from)...min(trackStamps.count - 1, to) {
-            let hidden = !(new?.contains(i) ?? false)
-            borderStamps[i].isHidden = hidden
-            trackStamps[i].isHidden = hidden
-        }
-        visibleStamps = new
-    }
-
-    private static let discTexture: SKTexture = {
-        let d: CGFloat = 256
-        let image = UIGraphicsImageRenderer(size: CGSize(width: d, height: d)).image { ctx in
-            UIColor.white.setFill()
-            ctx.cgContext.fillEllipse(in: CGRect(x: 1, y: 1, width: d - 2, height: d - 2))
-        }
-        return SKTexture(image: image)
-    }()
-
-    private static func resample(_ points: [CGPoint], spacing: CGFloat) -> [CGPoint] {
-        guard var last = points.first else { return [] }
-        var result = [last]
-        var carried: CGFloat = 0
-        for next in points.dropFirst() {
-            var segment = hypot(next.x - last.x, next.y - last.y)
-            guard segment > 0 else { continue }
-            let dx = (next.x - last.x) / segment, dy = (next.y - last.y) / segment
-            var start = last
-            var need = spacing - carried
-            while segment >= need {
-                start = CGPoint(x: start.x + dx * need, y: start.y + dy * need)
-                result.append(start)
-                segment -= need
-                need = spacing
-                carried = 0
-            }
-            carried += segment
-            last = next
-        }
-        if let end = points.last, let tail = result.last, hypot(end.x - tail.x, end.y - tail.y) > 1 { result.append(end) }
-        return result
-    }
-
     func placeBall(at position: CGPoint) {
-        ball?.isHidden = false
+        if ball?.isHidden == true { ball?.isHidden = false }
         ball?.position = position
         follow?.position = position
     }
@@ -308,48 +660,63 @@ final class ObjectNode: SKNode {
         follow.removeAllActions()
         if tracking {
             follow.isHidden = false
-            if cfg.followAnim {
+            if followAnim {
                 follow.setScale(0.5)
                 follow.alpha = 0.3
-                follow.run(.group([.scale(to: 1, duration: 0.15), .fadeIn(withDuration: 0.15)]))
+                follow.run(Self.followInAction)
             } else {
                 follow.setScale(1)
                 follow.alpha = 1
             }
-        } else if cfg.followAnim {
-            follow.run(.sequence([.group([.scale(to: 0.8, duration: 0.1), .fadeOut(withDuration: 0.1)]), .hide()]))
+        } else if followAnim {
+            follow.run(Self.followOutAction)
         } else {
             follow.isHidden = true
         }
     }
 
     func headHit() {
-        head.run(.group([.scale(to: scale * 1.4, duration: 0.15), .fadeOut(withDuration: 0.15)]))
+        headWasHit = true
+        headRing.run(Self.headRingHitAction)
+        headDigits?.run(Self.headDigitsHitAction)
         approach.isHidden = true
+        approachActive = false
     }
 
     func headMissed() {
-        head.run(.fadeOut(withDuration: 0.1))
+        head.run(Self.headMissAction)
         approach.isHidden = true
+        approachActive = false
     }
 
     func eventHandled(_ index: Int, hit: Bool) {
-        for node in [tickNodes[index], arrowNodes[index]].compactMap({ $0 }) {
+        if let node = tickNodes[index] {
             node.removeAllActions()
             node.run(hit ? .group([.scale(to: scale * 1.4, duration: 0.1), .fadeOut(withDuration: 0.1)])
-                         : .fadeOut(withDuration: 0.15))
+                         : Self.eventMissAction)
+        }
+        if let node = arrowNodes[index] {
+            node.removeAllActions()
+            node.run(hit ? .group([.scale(to: scale * 1.4, duration: 0.1), .fadeOut(withDuration: 0.1)])
+                         : Self.eventMissAction)
         }
     }
 
     /// Plays the exit animation, then removes the node.
     func finish(hit: Bool) {
-        let fade = SKAction.sequence([.fadeOut(withDuration: hit ? 0.2 : 0.12), .removeFromParent()])
-        if object.kind.isCircleOnly {
-            if hit { head.run(.scale(to: scale * 1.4, duration: 0.2)) }
-            approach.isHidden = true
-        }
         followVisible = false
-        run(fade)
+        if object.kind.isCircleOnly {
+            approach.isHidden = true
+            approachActive = false
+            if headWasHit {
+                // headHit() already animates headRing (240ms expand+fade) and headDigits (60ms fast vanish).
+                run(Self.finishCircleHitAction)
+            } else {
+                run(Self.finishMissAction)
+            }
+            return
+        }
+        run(hit ? Self.finishHitAction : Self.finishMissAction)
     }
 }
 
@@ -364,38 +731,44 @@ final class SpinnerView: SKNode {
     private let ring = Assets.sprite("spinner-approachcircle")
     private let spinText = Assets.sprite("spinner-spin")
     private let clearText = Assets.sprite("spinner-clear")
-    private let meterMask = SKSpriteNode(color: .white, size: .zero)
     private let meter = Assets.sprite("spinner-metre")
+    private let meterBaseTexture: SKTexture?
+    private let meterScaledSize: CGSize
+    private let usesClassicMeter: Bool
+    private var lastMeterProgress: CGFloat = -1
     private let unit: CGFloat
     private var spinTop: SKSpriteNode?, middle: SKSpriteNode?, middle2: SKSpriteNode?, glow: SKSpriteNode?
 
     init(duration: Double, fieldHeight: CGFloat) {
         unit = min(1, fieldHeight * 0.9 / max(1, Assets.size("spinner-circle").height))
+        meterBaseTexture = meter.texture
+        meterScaledSize = CGSize(width: meter.size.width * unit, height: meter.size.height * unit)
+        let isNewStyle = Assets.hasCustom("spinner-top") || Assets.hasCustom("spinner-bottom")
+        usesClassicMeter = !isNewStyle
         super.init()
+
         let background = Assets.sprite("spinner-background")
         background.setScale(unit)
         background.alpha = 0.6
-        background.zPosition = -0.001
+        background.zPosition = 0.0
         addChild(background)
 
-        let crop = SKCropNode()
-        meterMask.anchorPoint = CGPoint(x: 0.5, y: 0)
-        meterMask.size = CGSize(width: meter.size.width, height: 0)
-        meterMask.position = CGPoint(x: 0, y: -meter.size.height / 2)
-        crop.maskNode = meterMask
-        crop.addChild(meter)
-        crop.setScale(unit)
-        crop.zPosition = 0
-        addChild(crop)
+        // Direct UV sub-rect cropping instead of SKCropNode avoids offscreen stencil render passes.
+        // Keep meter scale at 1.0 and apply unit directly to size so dynamic height updates never drift.
+        meter.anchorPoint = CGPoint(x: 0.5, y: 0)
+        meter.position = CGPoint(x: 0, y: -meterScaledSize.height / 2)
+        meter.size = CGSize(width: meterScaledSize.width, height: 0)
+        meter.zPosition = 0.1
+        meter.isHidden = true
+        addChild(meter)
 
         disc.setScale(unit)
-        disc.zPosition = 0.0005
+        disc.zPosition = 0.3
         addChild(disc)
 
         // Newer-style spinner skins: bottom / top (spins) / middle layers, a glow, plus the osu! and rpm pieces.
-        if Assets.hasCustom("spinner-top") || Assets.hasCustom("spinner-bottom") {
+        if isNewStyle {
             disc.isHidden = true
-            crop.isHidden = true
             func layer(_ name: String, z: CGFloat) -> SKSpriteNode? {
                 guard Assets.exists(name) else { return nil }
                 let node = Assets.sprite(name)
@@ -404,29 +777,29 @@ final class SpinnerView: SKNode {
                 addChild(node)
                 return node
             }
-            _ = layer("spinner-bottom", z: 0.0004)
-            spinTop = layer("spinner-top", z: 0.0006)
-            middle = layer("spinner-middle", z: 0.0007)
-            middle2 = layer("spinner-middle2", z: 0.0008)
+            _ = layer("spinner-bottom", z: 0.2)
+            spinTop = layer("spinner-top", z: 0.4)
+            middle = layer("spinner-middle", z: 0.5)
+            middle2 = layer("spinner-middle2", z: 0.6)
             middle2?.isHidden = true
-            glow = layer("spinner-glow", z: 0.0009)
+            glow = layer("spinner-glow", z: 0.7)
             glow?.blendMode = .add
             glow?.alpha = 0
-            if let osu = layer("spinner-osu", z: 0.0012) { osu.position = CGPoint(x: 0, y: fieldHeight * 0.3) }
-            if let rpm = layer("spinner-rpm", z: 0.0012) { rpm.position = CGPoint(x: 0, y: -fieldHeight * 0.42) }
+            if let osu = layer("spinner-osu", z: 1.0) { osu.position = CGPoint(x: 0, y: fieldHeight * 0.3) }
+            if let rpm = layer("spinner-rpm", z: 1.0) { rpm.position = CGPoint(x: 0, y: -fieldHeight * 0.42) }
         }
         ring.setScale(unit * 1.7)
-        ring.zPosition = 0.001
+        ring.zPosition = 0.8
         addChild(ring)
 
         spinText.position = CGPoint(x: 0, y: -fieldHeight * 0.38)
         spinText.setScale(unit)
-        spinText.zPosition = 0.002
+        spinText.zPosition = 1.1
         addChild(spinText)
         clearText.position = CGPoint(x: 0, y: fieldHeight * 0.3)
         clearText.setScale(unit)
         clearText.alpha = 0
-        clearText.zPosition = 0.002
+        clearText.zPosition = 1.1
         addChild(clearText)
     }
 
@@ -445,7 +818,19 @@ final class SpinnerView: SKNode {
         spinTop?.zRotation += delta
         glow?.alpha = min(1, progress)
         if cleared { middle2?.isHidden = false; middle?.isHidden = middle2 == nil }
-        meterMask.size.height = meter.size.height * min(1, progress)
+        if usesClassicMeter {
+            let p = min(1, max(0, progress))
+            if p <= 0.001 {
+                meter.isHidden = true
+            } else if abs(p - lastMeterProgress) > 0.002 {
+                lastMeterProgress = p
+                meter.isHidden = false
+                if let base = meterBaseTexture {
+                    meter.texture = SKTexture(rect: CGRect(x: 0, y: 0, width: 1, height: p), in: base)
+                    meter.size = CGSize(width: meterScaledSize.width, height: meterScaledSize.height * p)
+                }
+            }
+        }
         if delta != 0 { spinText.alpha = 0 }
         clearText.alpha = cleared ? 1 : 0
     }
