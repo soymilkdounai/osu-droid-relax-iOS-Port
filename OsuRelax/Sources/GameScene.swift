@@ -107,6 +107,7 @@ final class GameScene: SKScene {
 
     // Objects
     private var nextObject = 0
+    private var spawnZ: CGFloat = 580
     private var active: [ObjectNode] = []
     private var sliderBreaks = 0
     private var autoIndex = 0
@@ -331,7 +332,7 @@ final class GameScene: SKScene {
         loadingLabel.text = L10n.t("加载中...", "Loading...")
         loadingLabel.fontSize = 36
         loadingLabel.position = CGPoint(x: size.width / 2, y: size.height / 2)
-        loadingLabel.zPosition = 900
+        loadingLabel.zPosition = 1900
         addChild(loadingLabel)
 
         let audio = BeatmapFiles.audio(map.audioFile, in: map.folder) ?? map.folder.appendingPathComponent(map.audioFile)
@@ -376,7 +377,7 @@ final class GameScene: SKScene {
         judgementPool.reserveCapacity(32)
         for _ in 0..<32 {
             let sprite = SKSpriteNode(texture: defaultJSpec.0, size: defaultJSpec.1)
-            sprite.zPosition = 300
+            sprite.zPosition = 1260
             sprite.isHidden = true
             addChild(sprite)
             judgementPool.append(sprite)
@@ -386,7 +387,7 @@ final class GameScene: SKScene {
         particlePool.reserveCapacity(90)
         for _ in 0..<90 {
             let dot = SKSpriteNode(texture: defaultPSpec.0, size: defaultPSpec.1)
-            dot.zPosition = 280
+            dot.zPosition = 1230
             dot.isHidden = true
             addChild(dot)
             particlePool.append(dot)
@@ -399,7 +400,7 @@ final class GameScene: SKScene {
             for _ in 0..<48 {
                 let dot = SKSpriteNode(texture: spec.0, size: spec.1)
                 dot.setScale(cachedCursorScale)
-                dot.zPosition = 780
+                dot.zPosition = 1780
                 dot.isHidden = true
                 addChild(dot)
                 trailPool.append(dot)
@@ -722,7 +723,7 @@ final class GameScene: SKScene {
     }
 
     private func buildHUD() {
-        hud.zPosition = 500
+        hud.zPosition = 1500
         addChild(hud)
         buildHealthBar()
 
@@ -998,12 +999,33 @@ final class GameScene: SKScene {
                                   scale: objectScale, preempt: preempt, hiddenMod: hidden,
                                   firstObject: nextObject == 0, cfg: cfg, fieldHeight: size.height,
                                   convert: converter(for: object), resources: res)
-            node.zPosition = 100 - CGFloat(nextObject % 5000) * 0.01
+            node.zPosition = allocateObjectZ()
             node.alpha = 0
             addChild(node)
             active.append(node)
             nextObject += 1
         }
+    }
+
+    /// Assigns strictly decreasing integer zPositions (step = 2.0) inside [100, 580] so earlier objects
+    /// always render above later ones with zero SpriteKit float/depth quantization collisions.
+    private func allocateObjectZ() -> CGFloat {
+        if spawnZ < 102 {
+            var maxAlive: CGFloat = spawnZ
+            for case let obj as ObjectNode in children {
+                if obj.zPosition > maxAlive { maxAlive = obj.zPosition }
+            }
+            let shift = 580 - maxAlive
+            if shift > 0 {
+                for case let obj as ObjectNode in children {
+                    obj.zPosition += shift
+                }
+                spawnZ += shift
+            }
+        }
+        let z = spawnZ
+        spawnZ -= 2
+        return z
     }
 
     // MARK: follow points
@@ -1134,7 +1156,7 @@ final class GameScene: SKScene {
             let pass = health.value >= 0.5
             let icon = Assets.sprite(pass ? "section-pass" : "section-fail")
             icon.position = CGPoint(x: size.width / 2, y: size.height / 2)
-            icon.zPosition = 400
+            icon.zPosition = 1350
             icon.alpha = 0
             addChild(icon)
             icon.run(.sequence([.fadeIn(withDuration: 0.3), .wait(forDuration: 1.0), .fadeOut(withDuration: 0.3), .removeFromParent()]))
@@ -1150,7 +1172,7 @@ final class GameScene: SKScene {
                         arrow.setScale(fit)
                         arrow.xScale = (side < 0 ? 1 : -1) * abs(arrow.xScale)
                         arrow.position = CGPoint(x: size.width / 2 + CGFloat(side) * size.width * 0.385, y: size.height * CGFloat(row))
-                        arrow.zPosition = 350
+                        arrow.zPosition = 1300
                         arrow.alpha = 0
                         addChild(arrow)
                         arrowNodes.append(arrow)
@@ -1227,10 +1249,10 @@ final class GameScene: SKScene {
         while cursorNodes.count < down.count {
             let node = Assets.sprite("cursor")
             node.setScale(cachedCursorScale)
-            node.zPosition = 800
+            node.zPosition = 1800
             if cachedHasCursorMiddle {
                 let middle = Assets.sprite("cursormiddle")
-                middle.zPosition = 0.01
+                middle.zPosition = 0.5
                 node.addChild(middle)
             }
             addChild(node)
@@ -1244,7 +1266,7 @@ final class GameScene: SKScene {
             if lastTrail[i] == nil, cachedHasCursorRipple {
                 let ripple = Assets.sprite("cursor-ripple")
                 ripple.position = target
-                ripple.zPosition = 790
+                ripple.zPosition = 1790
                 ripple.setScale(cachedCursorScale * 0.5)
                 ripple.alpha = 0.8
                 addChild(ripple)
@@ -1444,7 +1466,8 @@ final class GameScene: SKScene {
                 }
             }
             if now >= object.time {
-                let elapsed = min(now - object.time, Double(spans) * spanDuration)
+                let totalDuration = Double(spans) * spanDuration
+                let elapsed = min(now - object.time, totalDuration)
                 let span = min(spans - 1, Int(elapsed / spanDuration))
                 var progress = elapsed / spanDuration - Double(span)
                 if span % 2 == 1 { progress = 1 - progress }
@@ -1461,8 +1484,11 @@ final class GameScene: SKScene {
                         health.sliderPoint(hit: true, value: e.value)
                         if e.kind == .tick {
                             Sounds.shared.play(sliderSound("slidertick", object), volume: 1)
-                        } else {
+                        } else if e.kind == .repeatPoint {
                             playHit(object, edge: e.edge)
+                        } else {
+                            // Keep 36ms lenient tail judgement while deferring completion & tail hitsound to object.endTime
+                            node.tailHit = true
                         }
                         vibrate(cachedVibrateSlider)
                     } else {
@@ -1473,11 +1499,18 @@ final class GameScene: SKScene {
                     node.eventHandled(node.nextEvent, hit: node.tracking)
                     node.nextEvent += 1
                 }
-                if node.headJudged, node.nextEvent == node.events.count {
+                if node.headJudged, node.nextEvent == node.events.count, now >= object.endTime {
+                    // Let the slider ball travel all the way to object.endTime so it lands flush on the slider tail like osu!stable.
+                    let endProgress: Double = (spans % 2 == 1) ? 1.0 : 0.0
+                    let endPos = node.convert(path.position(at: endProgress))
+                    node.placeBall(at: endPos)
+                    if node.tailHit {
+                        playHit(object, edge: spans)
+                    }
                     node.tracking = false
                     let ratio = Double(node.hits) / Double(max(1, node.total))
                     let result = ratio >= 1 ? 300 : ratio >= 0.5 ? 100 : ratio > 0 ? 50 : 0
-                    complete(node, result: result, at: position)
+                    complete(node, result: result, at: endPos)
                     return true
                 }
             }
@@ -1566,7 +1599,7 @@ final class GameScene: SKScene {
             light.blendMode = .add
             light.position = at
             light.setScale(objectScale * 2.5)
-            light.zPosition = 250
+            light.zPosition = 1200
             addChild(light)
             light.run(lightingFadeAction)
         }
@@ -1604,7 +1637,7 @@ final class GameScene: SKScene {
         burst.anchorPoint = CGPoint(x: 0, y: 0)
         burst.position = CGPoint(x: -burst.size.width, y: 0)
         // Below hit-object z-band (50..100) so it never splits hit-object draw batching.
-        burst.zPosition = 45
+        burst.zPosition = 20
         addChild(burst)
         burst.run(.sequence([.moveTo(x: 0, duration: 0.25), .wait(forDuration: 0.6),
                              .group([.fadeOut(withDuration: 0.4), .moveTo(x: -burst.size.width, duration: 0.4)]),
@@ -1717,7 +1750,7 @@ final class GameScene: SKScene {
             skip.name = "skip"
             skip.anchorPoint = CGPoint(x: 1, y: 0)
             skip.position = CGPoint(x: size.width - 10, y: 10)
-            skip.zPosition = 600
+            skip.zPosition = 1600
             skip.setScale(0.8)
             addChild(skip)
             skipButton = skip
@@ -1754,7 +1787,7 @@ final class GameScene: SKScene {
         let overlay = SKSpriteNode(color: UIColor(red: 0.5, green: 0, blue: 0, alpha: 1), size: size)
         overlay.position = CGPoint(x: size.width / 2, y: size.height / 2)
         overlay.alpha = 0
-        overlay.zPosition = 700
+        overlay.zPosition = 1700
         overlay.name = "failOverlay"
         addChild(overlay)
         overlay.run(.fadeAlpha(to: 0.5, duration: 1.2))
@@ -1791,7 +1824,7 @@ final class GameScene: SKScene {
     private func showMenu(title: String?, canContinue: Bool) {
         let overlay = SKNode()
         overlay.name = "overlay"
-        overlay.zPosition = 1000
+        overlay.zPosition = 2000
         // Skins can ship pause-overlay / fail-background as full-screen pictures; otherwise the screen is just darkened.
         if let picture = Assets.fullscreen(canContinue ? "pause-overlay" : "fail-background", in: size) {
             picture.zPosition = 0
