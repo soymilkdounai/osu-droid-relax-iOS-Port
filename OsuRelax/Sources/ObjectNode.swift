@@ -227,11 +227,11 @@ final class ObjectNode: SKNode {
         head.addChild(circle)
 
         let overlay = SKSpriteNode(texture: overlaySpec.0, size: overlaySpec.1)
-        overlay.zPosition = 0.0001
+        overlay.zPosition = 0.0004
         head.addChild(overlay)
 
         let digits = Self.makeComboDigits(object.comboNumber, digits: res.digits)
-        digits.zPosition = 0.0002
+        digits.zPosition = 0.0008
         if res.comboAnim {
             digits.setScale(1.3)
             digits.run(.scale(to: 1, duration: min(0.3, preempt / 3)))
@@ -239,14 +239,16 @@ final class ObjectNode: SKNode {
         head.addChild(digits)
         head.position = convert(object.position)
         head.setScale(scale)
-        head.zPosition = 0.002
+        // osu!stable layering: place all hit circles and slider heads in a dedicated z-band (110..130)
+        // above all slider bodies (70..90), while preserving earlier-on-top order among heads.
+        head.zPosition = 40
         addChild(head)
 
         approach.color = color
         approach.colorBlendFactor = 1
         approach.position = head.position
-        // Place all approach circles in a dedicated z-band above hit circles (160..210) so Metal batches them together.
-        approach.zPosition = 110
+        // Dedicated approach circle z-band (190..210) above heads and slider balls for osu!stable look & Metal batching.
+        approach.zPosition = 120
         approach.setScale(scale * 3)
         approach.isHidden = hideApproach
         addChild(approach)
@@ -314,7 +316,7 @@ final class ObjectNode: SKNode {
                 let tick = SKSpriteNode(texture: res.sliderScorePoint.0, size: res.sliderScorePoint.1)
                 tick.position = convert(path.position(at: e.progress))
                 tick.setScale(scale)
-                tick.zPosition = 0.0015
+                tick.zPosition = 0.0008
                 addChild(tick)
                 tickNodes[i] = tick
             case .repeatPoint:
@@ -325,7 +327,7 @@ final class ObjectNode: SKNode {
                 let a = convert(inner), b = arrow.position
                 arrow.zRotation = atan2(a.y - b.y, a.x - b.x)
                 arrow.setScale(scale)
-                arrow.zPosition = 0.0018
+                arrow.zPosition = 0.0012
                 arrow.run(pulseAction)
                 addChild(arrow)
                 arrowNodes[i] = arrow
@@ -335,7 +337,7 @@ final class ObjectNode: SKNode {
                 endCircle.colorBlendFactor = 1
                 endCircle.position = convert(path.position(at: e.progress))
                 endCircle.setScale(scale)
-                endCircle.zPosition = 0.001
+                endCircle.zPosition = 0.0004
                 let overlay = SKSpriteNode(texture: res.sliderEndOverlay.0, size: res.sliderEndOverlay.1)
                 overlay.zPosition = 0.0001
                 endCircle.addChild(overlay)
@@ -348,13 +350,14 @@ final class ObjectNode: SKNode {
         if frames.count > 1 { ball.run(.repeatForever(.animate(with: frames, timePerFrame: 0.05))) }
         ball.setScale(scale)
         ball.isHidden = true
-        ball.zPosition = 0.0035
+        // Dedicated slider ball & follow circle z-band (150..170) above note heads, below approach circles.
+        ball.zPosition = 80.0005
         addChild(ball)
         self.ball = ball
 
         let follow = SKSpriteNode(texture: res.sliderFollowTexture, size: CGSize(width: 256 * scale, height: 256 * scale))
         follow.isHidden = true
-        follow.zPosition = 0.003
+        follow.zPosition = 80
         addChild(follow)
         self.follow = follow
     }

@@ -998,7 +998,8 @@ final class GameScene: SKScene {
                                   scale: objectScale, preempt: preempt, hiddenMod: hidden,
                                   firstObject: nextObject == 0, cfg: cfg, fieldHeight: size.height,
                                   convert: converter(for: object), resources: res)
-            node.zPosition = 100 - CGFloat(nextObject % 5000) * 0.01
+            // Base z-band (70..90] so slider bodies, note heads (+40), slider balls (+80), and approach circles (+120) stay strictly disjoint.
+            node.zPosition = 90 - CGFloat(nextObject % 10000) * 0.002
             node.alpha = 0
             addChild(node)
             active.append(node)
