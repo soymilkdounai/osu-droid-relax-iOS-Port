@@ -9,36 +9,6 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
         case diff(SetInfo, DiffInfo)
     }
 
-    private enum RowKey: Hashable {
-        case set(String)
-        case diff(String, String)
-    }
-
-    private final class RowEntry {
-        let key: RowKey
-        let node: SKNode
-        let bannerSprite: SKSpriteNode?
-        let mainSprite: SKSpriteNode
-        var bannerPath: String?
-        var overlaySig: String = ""
-        var currentX: CGFloat = 0
-        var currentY: CGFloat = 0
-        var targetX: CGFloat = 0
-        var targetY: CGFloat = 0
-        var currentAlpha: CGFloat = 1
-        var targetAlpha: CGFloat = 1
-        var pressProgress: CGFloat = 0
-        var pressed: Bool = false
-        var initialized: Bool = false
-
-        init(key: RowKey, node: SKNode, bannerSprite: SKSpriteNode?, mainSprite: SKSpriteNode) {
-            self.key = key
-            self.node = node
-            self.bannerSprite = bannerSprite
-            self.mainSprite = mainSprite
-        }
-    }
-
     // Data
     private var visible: [SetInfo] = []
     private var rows: [Row] = []
@@ -47,26 +17,20 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
     private var currentScores: [ScoreRecord] = []
     private var query = ""
 
-    // Layout & 120Hz Layered Carousel Animation
+    // Layout (osu!lazer mobile-style right-side uniform card carousel)
     private var uiK: CGFloat { size.width / 1280 }
     private var setCardH: CGFloat { 92 * uiK }
     private var diffCardH: CGFloat { 60 * uiK }
-    private var shadowPad: CGFloat { 10 * uiK }
-    private var collapsedLeftX: CGFloat { size.width * 0.542 }
-    private var expandedSetLeftX: CGFloat { size.width * 0.520 }
-    private var diffBaseLeftX: CGFloat { size.width * 0.556 }
-    private var selectedDiffLeftX: CGFloat { size.width * 0.506 }
-    private var cardWidth: CGFloat { size.width - selectedDiffLeftX + 42 * uiK }
+    private var collapsedLeftX: CGFloat { size.width * 0.545 }
+    private var expandedSetLeftX: CGFloat { size.width * 0.518 }
+    private var diffLeftX: CGFloat { size.width * 0.562 }
+    private var selectedDiffLeftX: CGFloat { size.width * 0.514 }
+    private var cardWidth: CGFloat { size.width - selectedDiffLeftX + 36 * uiK }
     private var rowCenters: [CGFloat] = []
     private var scroll: CGFloat = 0
     private var scrollTarget: CGFloat?
     private var velocity: CGFloat = 0
     private var lastTime: TimeInterval = 0
-    private var needsCarouselLayout = true
-    private var hasActiveRowAnimations = false
-    private var expandingFolder: String?
-    private var expandAnchorY: CGFloat = 0
-    private var expandProgress: CGFloat = 1
 
     // Left Score/Replay List Layout & Scroll
     private let scoreCrop = SKCropNode()
@@ -76,13 +40,11 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
     private var scoreVelocity: CGFloat = 0
     private var scoreMaxScroll: CGFloat = 0
 
-    // Nodes & Texture Caches (zero per-rebuild re-rasterization)
+    // Nodes
     private let list = SKNode()
-    private var rowEntries: [RowKey: RowEntry] = [:]
-    private var visibleRowIndices: [Int: RowKey] = [:]
+    private var rowNodes: [Int: SKNode] = [:]
+    private var rowBanners: [Int: (sprite: SKSpriteNode, path: String?)] = [:]
     private var bannerCache: [String: SKTexture] = [:]
-    private var setOverlayCache: [String: SKTexture] = [:]
-    private var diffCardCache: [String: SKTexture] = [:]
     private var bannerLoading: Set<String> = []
     private var fallbackBannerTexture: SKTexture?
     private var bestMarkByMap: [String: String] = [:]
@@ -142,21 +104,19 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
             // Several notifications can arrive for one download; rescan once shortly after the last.
             self?.removeAction(forKey: "rescan")
             self?.run(.sequence([.wait(forDuration: 0.6), .run {
-                self?.invalidateCardCaches(includeBanners: true)
+                self?.bannerCache.removeAll()
                 Library.reload { self?.loaded() }
             }]), withKey: "rescan")
         }
         scoresObserver = NotificationCenter.default.addObserver(forName: .scoresChanged, object: nil, queue: .main) { [weak self] _ in
             self?.refreshBestMarks()
-            self?.diffCardCache.removeAll()
             self?.updateScores(preserveScroll: true)
             self?.buildProfileCard()
-            self?.rebuildRows(animated: false)
+            self?.rebuildRows()
         }
         langObserver = NotificationCenter.default.addObserver(forName: .languageChanged, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
             self.searchLabel.text = self.query.isEmpty ? "" : "\(L10n.t("搜索", "Search")): \(self.query)"
-            self.invalidateCardCaches(includeBanners: false)
             self.buildProfileCard()
             if self.selectedSet != nil && self.selectedDiff != nil {
                 self.updateInfo()
@@ -164,7 +124,7 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
                 self.infoLabels[0].text = L10n.t("暂无本地谱面", "No beatmaps yet")
                 self.infoLabels[1].text = L10n.t("点击右上角导入或下载按钮添加谱面。", "Use Import or Download to add some.")
             }
-            self.rebuildRows(animated: false)
+            self.rebuildRows()
         }
     }
 
@@ -437,25 +397,7 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
         }
     }
 
-    private func invalidateCardCaches(includeBanners: Bool) {
-        if includeBanners {
-            bannerCache.removeAll()
-            fallbackBannerTexture = nil
-        }
-        setOverlayCache.removeAll()
-        diffCardCache.removeAll()
-        if setOverlayCache.count > 180 { setOverlayCache.removeAll() }
-    }
-
-    private func rowKey(for row: Row) -> RowKey {
-        switch row {
-        case let .set(set): return .set(set.folder)
-        case let .diff(set, diff): return .diff(set.folder, diff.file)
-        }
-    }
-
-    private func rebuildRows(animated: Bool = false, newlyExpandedFolder: String? = nil) {
-        let prevExpandedFolder = expandingFolder
+    private func rebuildRows() {
         rows = []
         for set in visible {
             rows.append(.set(set))
@@ -473,36 +415,9 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
             }
             rowCenters.append(cursor)
         }
-
-        // Remove RowEntries that no longer exist in rows (e.g. collapsed diffs or filtered-out sets)
-        var validKeys = Set<RowKey>()
-        validKeys.reserveCapacity(rows.count)
-        for r in rows { validKeys.insert(rowKey(for: r)) }
-        for (k, entry) in rowEntries where !validKeys.contains(k) {
-            entry.node.removeFromParent()
-            rowEntries.removeValue(forKey: k)
-        }
-        visibleRowIndices.removeAll(keepingCapacity: true)
-
-        if animated, let folder = newlyExpandedFolder {
-            expandingFolder = folder
-            expandProgress = 0
-            if let setIdx = rowIndex(of: nil, in: SetInfo(folder: folder, title: "", artist: "", titleUnicode: "", artistUnicode: "", creator: "", tags: "", setID: 0, added: 0, diffs: [])),
-               let existingSet = rowEntries[.set(folder)], existingSet.initialized {
-                expandAnchorY = existingSet.currentY
-            } else {
-                expandAnchorY = size.height * 0.48
-            }
-        } else if !animated {
-            expandingFolder = nil
-            expandProgress = 1
-            if prevExpandedFolder != nil {
-                for entry in rowEntries.values { entry.initialized = false }
-            }
-        }
-
-        needsCarouselLayout = true
-        hasActiveRowAnimations = animated
+        rowNodes.values.forEach { $0.removeFromParent() }
+        rowNodes.removeAll()
+        rowBanners.removeAll()
         clampScroll()
     }
 
@@ -518,22 +433,16 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
     // MARK: selection
 
     private func select(_ set: SetInfo, _ diff: DiffInfo?, playMusic: Bool = true, jump: Bool = false) {
-        let setChanged = (selectedSet?.folder != set.folder)
         selectedSet = set
         selectedDiff = diff
         UserDefaults.standard.set(set.folder, forKey: "lastSet")
         UserDefaults.standard.set(diff?.file, forKey: "lastDiff")
         if playMusic, let diff { MusicPlayer.shared.play(set: set, diff: diff) }
-        rebuildRows(animated: !jump, newlyExpandedFolder: (!jump && setChanged) ? set.folder : nil)
+        rebuildRows()
         updateInfo()
         setBackground(diff.flatMap { set.backgroundURL($0) })
         if let index = rowIndex(of: diff, in: set) ?? rowIndex(of: nil, in: set), index < rowCenters.count {
-            if jump {
-                scroll = rowCenters[index]
-                needsCarouselLayout = true
-            } else {
-                scrollTarget = rowCenters[index]
-            }
+            if jump { scroll = rowCenters[index] } else { scrollTarget = rowCenters[index] }
         }
     }
 
@@ -836,6 +745,9 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
     }
 
     private static func pillTextColor(for stars: Double, bg: UIColor) -> UIColor {
+        if stars >= 6.5 {
+            return UIColor(red: 1.0, green: 0.86, blue: 0.42, alpha: 1)
+        }
         var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
         bg.getRed(&r, green: &g, blue: &b, alpha: &a)
         let lum = 0.299 * r + 0.587 * g + 0.114 * b
@@ -886,21 +798,10 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
         ctx.restoreGState()
     }
 
-    private static func drawBottomCardShadow(in cg: CGContext, cardRect: CGRect, cornerR: CGFloat, shadowPad: CGFloat) {
-        guard shadowPad > 0.5 else { return }
-        cg.saveGState()
-        let shadowRect = CGRect(x: cardRect.minX + 2, y: cardRect.minY, width: cardRect.width, height: cardRect.height)
-        cg.setShadow(offset: CGSize(width: 0, height: shadowPad * 0.52), blur: shadowPad * 0.72,
-                     color: UIColor(red: 0.01, green: 0.02, blue: 0.05, alpha: 0.72).cgColor)
-        cg.setFillColor(UIColor(red: 0.02, green: 0.03, blue: 0.06, alpha: 0.85).cgColor)
-        roundedLeftPath(in: shadowRect, radius: cornerR).fill()
-        cg.restoreGState()
-    }
-
     private func defaultBannerTexture() -> SKTexture {
         if let cached = fallbackBannerTexture { return cached }
-        let texSize = CGSize(width: cardWidth, height: setCardH + shadowPad)
-        let img = Self.renderSetBannerImage(nil, cardHeight: setCardH, totalSize: texSize, cornerRadius: 11 * uiK)
+        let texSize = CGSize(width: cardWidth, height: setCardH)
+        let img = Self.renderSetBannerImage(nil, size: texSize, cornerRadius: 11 * uiK)
         let tex = SKTexture(image: img)
         fallbackBannerTexture = tex
         return tex
@@ -912,22 +813,21 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
         if let cached = bannerCache[key] { return cached }
         if !bannerLoading.contains(key) {
             bannerLoading.insert(key)
-            let cardH = setCardH
-            let texSize = CGSize(width: cardWidth, height: cardH + shadowPad)
+            let texSize = CGSize(width: cardWidth, height: setCardH)
             let radius = 11 * uiK
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 let rawImage = UIImage(contentsOfFile: url.path)
-                let rendered = rawImage.map { Self.renderSetBannerImage($0, cardHeight: cardH, totalSize: texSize, cornerRadius: radius) }
+                let rendered = rawImage.map { Self.renderSetBannerImage($0, size: texSize, cornerRadius: radius) }
                 DispatchQueue.main.async {
                     guard let self else { return }
                     self.bannerLoading.remove(key)
-                    let finalImage = rendered ?? BeatmapFiles.image(at: url).map { Self.renderSetBannerImage($0, cardHeight: cardH, totalSize: texSize, cornerRadius: radius) }
+                    let finalImage = rendered ?? BeatmapFiles.image(at: url).map { Self.renderSetBannerImage($0, size: texSize, cornerRadius: radius) }
                     guard let finalImage else { return }
                     if self.bannerCache.count > 140 { self.bannerCache.removeAll() }
                     let tex = SKTexture(image: finalImage)
                     self.bannerCache[key] = tex
-                    for (_, entry) in self.rowEntries where entry.bannerPath == key {
-                        entry.bannerSprite?.texture = tex
+                    for (_, item) in self.rowBanners where item.path == key {
+                        item.sprite.texture = tex
                     }
                 }
             }
@@ -935,20 +835,14 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
         return defaultBannerTexture()
     }
 
-    private static func renderSetBannerImage(_ image: UIImage?, cardHeight: CGFloat, totalSize: CGSize, cornerRadius: CGFloat) -> UIImage {
+    private static func renderSetBannerImage(_ image: UIImage?, size: CGSize, cornerRadius: CGFloat) -> UIImage {
         let fmt = UIGraphicsImageRendererFormat.default()
-        fmt.scale = 1.25
+        fmt.scale = 1.5
         fmt.opaque = false
-        let renderer = UIGraphicsImageRenderer(size: totalSize, format: fmt)
+        let renderer = UIGraphicsImageRenderer(size: size, format: fmt)
         return renderer.image { ctx in
             let cg = ctx.cgContext
-            let rect = CGRect(x: 0, y: 0, width: totalSize.width, height: cardHeight)
-            let shadowPad = max(0, totalSize.height - cardHeight)
-
-            // Baked soft drop shadow beneath card (zero extra SpriteKit nodes!)
-            drawBottomCardShadow(in: cg, cardRect: rect, cornerR: cornerRadius, shadowPad: shadowPad)
-
-            cg.saveGState()
+            let rect = CGRect(origin: .zero, size: size)
             let clip = roundedLeftPath(in: rect, radius: cornerRadius)
             clip.addClip()
 
@@ -957,47 +851,44 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
             cg.fill(rect)
 
             if let image {
-                let sx = rect.width / max(1, image.size.width)
-                let sy = rect.height / max(1, image.size.height)
+                let sx = size.width / max(1, image.size.width)
+                let sy = size.height / max(1, image.size.height)
                 let s = max(sx, sy)
                 let w = image.size.width * s
                 let h = image.size.height * s
-                let drawRect = CGRect(x: (rect.width - w) * 0.5, y: (rect.height - h) * 0.5, width: w, height: h)
+                let drawRect = CGRect(x: (size.width - w) * 0.5, y: (size.height - h) * 0.5, width: w, height: h)
                 image.draw(in: drawRect)
+                // Light uniform tint only (no left-side black gradient) so full artwork shows edge-to-edge
                 cg.setFillColor(UIColor(white: 0, alpha: 0.22).cgColor)
                 cg.fill(rect)
             } else {
+                // Clean diagonal slate-blue fallback shimmer when a beatmap has no BG image
                 let cs = CGColorSpaceCreateDeviceRGB()
                 let cols = [
                     UIColor(red: 0.11, green: 0.13, blue: 0.20, alpha: 1).cgColor,
                     UIColor(red: 0.17, green: 0.22, blue: 0.34, alpha: 1).cgColor
                 ] as CFArray
                 if let g = CGGradient(colorsSpace: cs, colors: cols, locations: [0, 1]) {
-                    cg.drawLinearGradient(g, start: .zero, end: CGPoint(x: rect.width, y: rect.height), options: [])
+                    cg.drawLinearGradient(g, start: .zero, end: CGPoint(x: size.width, y: size.height), options: [])
                 }
             }
 
             // Subtle top highlight hairline
-            cg.setFillColor(UIColor(white: 1, alpha: 0.12).cgColor)
-            cg.fill(CGRect(x: 0, y: 0, width: rect.width, height: 1))
-            cg.restoreGState()
+            cg.setFillColor(UIColor(white: 1, alpha: 0.10).cgColor)
+            cg.fill(CGRect(x: 0, y: 0, width: size.width, height: 1))
         }
     }
 
     private func renderSetOverlay(set: SetInfo, expanded: Bool, leftEdge: CGFloat) -> SKTexture {
-        let sig = "\(set.folder)|\(expanded)|\(set.isFavorite)|\(Settings.shared.romanized)|\(Int(leftEdge.rounded()))"
-        if let cached = setOverlayCache[sig] { return cached }
-
-        let totalSize = CGSize(width: cardWidth, height: setCardH + shadowPad)
         let size = CGSize(width: cardWidth, height: setCardH)
         let k = uiK
         let cornerR = 11 * k
         let safeRightX = max(size.width * 0.55, (self.size.width - max(22 * k, Router.shared.safeInset * 0.55)) - leftEdge)
 
         let fmt = UIGraphicsImageRendererFormat.default()
-        fmt.scale = 1.25
+        fmt.scale = 1.5
         fmt.opaque = false
-        let renderer = UIGraphicsImageRenderer(size: totalSize, format: fmt)
+        let renderer = UIGraphicsImageRenderer(size: size, format: fmt)
 
         let img = renderer.image { ctx in
             let cg = ctx.cgContext
@@ -1111,7 +1002,7 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
                 barPath.fill()
                 if dStars >= 8.3 {
                     barPath.lineWidth = 0.8 * k
-                    UIColor(white: 1.0, alpha: 0.55).setStroke()
+                    UIColor(red: 1.0, green: 0.86, blue: 0.42, alpha: 0.72).setStroke()
                     barPath.stroke()
                 }
                 barX += barW + barGap
@@ -1134,43 +1025,30 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
                 : UIColor(white: 1, alpha: 0.16)).setStroke()
             borderPath.stroke()
         }
-        let tex = SKTexture(image: img)
-        if setOverlayCache.count > 180 { setOverlayCache.removeAll() }
-        setOverlayCache[sig] = tex
-        return tex
+        return SKTexture(image: img)
     }
 
     private func renderDiffCard(set: SetInfo, diff: DiffInfo, selected: Bool, leftEdge: CGFloat) -> SKTexture {
-        let mapKey = "\(set.folder)/\(diff.file)"
-        let mods = Mods.saved
-        let effectiveStars = AkatsukiPP.attributes(forMapKey: mapKey, mods: mods)?.stars ?? diff.shown
-        let bestMark = bestMarkByMap[mapKey]
-        let starKey = Int((effectiveStars * 100).rounded())
-        let sig = "\(mapKey)|\(starKey)|\(selected)|\(bestMark ?? "-")|\(Int(leftEdge.rounded()))"
-        if let cached = diffCardCache[sig] { return cached }
-
-        let totalSize = CGSize(width: cardWidth, height: diffCardH + shadowPad)
         let size = CGSize(width: cardWidth, height: diffCardH)
         let k = uiK
         let cornerR = 10 * k
         let safeRightX = max(size.width * 0.55, (self.size.width - max(22 * k, Router.shared.safeInset * 0.55)) - leftEdge)
 
+        let mapKey = "\(set.folder)/\(diff.file)"
+        let mods = Mods.saved
+        let effectiveStars = AkatsukiPP.attributes(forMapKey: mapKey, mods: mods)?.stars ?? diff.shown
         let starCol = Self.lazerStarColor(for: effectiveStars)
         let pillFg = Self.pillTextColor(for: effectiveStars, bg: starCol)
+        let bestMark = bestMarkByMap[mapKey]
 
         let fmt = UIGraphicsImageRendererFormat.default()
-        fmt.scale = 1.25
+        fmt.scale = 1.5
         fmt.opaque = false
-        let renderer = UIGraphicsImageRenderer(size: totalSize, format: fmt)
+        let renderer = UIGraphicsImageRenderer(size: size, format: fmt)
 
         let img = renderer.image { ctx in
             let cg = ctx.cgContext
             let rect = CGRect(origin: .zero, size: size)
-
-            // Baked soft drop shadow beneath difficulty card (casts onto the next card in the staircase!)
-            Self.drawBottomCardShadow(in: cg, cardRect: rect, cornerR: cornerR,
-                                      shadowPad: selected ? shadowPad : shadowPad * 0.72)
-
             let clip = Self.roundedLeftPath(in: rect, radius: cornerR)
             clip.addClip()
 
@@ -1277,7 +1155,7 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
             pillPath.fill()
             if effectiveStars >= 8.3 {
                 pillPath.lineWidth = 0.9 * k
-                UIColor(white: 1.0, alpha: 0.42).setStroke()
+                UIColor(red: 1.0, green: 0.86, blue: 0.42, alpha: 0.55).setStroke()
                 pillPath.stroke()
             }
             NSString(string: starStr).draw(
@@ -1287,7 +1165,7 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
 
             // Mini star icons / dots (1..10) right next to the pill
             let miniStarColor = effectiveStars >= 8.3
-                ? UIColor(white: 0.94, alpha: 0.92)
+                ? UIColor(red: 1.0, green: 0.86, blue: 0.42, alpha: 0.92)
                 : starCol
             let starCenterY = botY + pillH / 2
             var sx = pillRect.maxX + 12 * k
@@ -1321,8 +1199,8 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
             let borderColor: UIColor
             if effectiveStars >= 8.3 {
                 borderColor = selected
-                    ? UIColor(white: 1.0, alpha: 0.88)
-                    : UIColor(white: 1, alpha: 0.24)
+                    ? UIColor(red: 1.0, green: 0.86, blue: 0.42, alpha: 0.90)
+                    : UIColor(white: 1, alpha: 0.22)
             } else {
                 borderColor = selected
                     ? Self.blendColor(starCol, with: .white, amount: 0.45)
@@ -1331,115 +1209,51 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
             borderColor.setStroke()
             borderPath.stroke()
         }
-        let tex = SKTexture(image: img)
-        if diffCardCache.count > 220 { diffCardCache.removeAll() }
-        diffCardCache[sig] = tex
-        return tex
+        return SKTexture(image: img)
     }
 
-    /// Computes target X position with osu!lazer mobile staircase cascade + parabolic vertical scroll wedge curve.
-    private func targetLeftEdge(for index: Int, rankInSet: Int, y: CGFloat) -> CGFloat {
-        let focusY = size.height * 0.48
-        let normY = max(-1.15, min(1.15, (y - focusY) / max(1, size.height * 0.52)))
-        // Gentle parabolic wedge curve: center card juts slightly left, top/bottom edges curve smoothly inward
-        let wedgeCurve = (normY * normY) * 20 * uiK
-        // Subtle velocity-responsive parallax during fast flick scrolling
-        let velShift = max(-8 * uiK, min(8 * uiK, -velocity * 0.0022))
+    private func rowLeftEdge(for index: Int) -> CGFloat {
+        switch rows[index] {
+        case let .set(set):
+            return (set.folder == selectedSet?.folder) ? expandedSetLeftX : collapsedLeftX
+        case let .diff(_, diff):
+            return (diff.file == selectedDiff?.file) ? selectedDiffLeftX : diffLeftX
+        }
+    }
+
+    private func makeRow(_ index: Int) -> SKNode {
+        let node = SKNode()
+        let leftEdge = rowLeftEdge(for: index)
 
         switch rows[index] {
         case let .set(set):
             let expanded = (set.folder == selectedSet?.folder)
-            let base = expanded ? expandedSetLeftX : collapsedLeftX
-            return base + (expanded ? wedgeCurve * 0.45 : wedgeCurve) + velShift
-        case let .diff(_, diff):
-            let selected = (diff.file == selectedDiff?.file)
-            if selected {
-                return selectedDiffLeftX + wedgeCurve * 0.30 + velShift * 0.5
-            }
-            // Diagonal staircase cascade down the difficulty stack (like osu!lazer WedgeCarousel)
-            let stairOffset = CGFloat(min(6, max(0, rankInSet))) * 7.5 * uiK
-            return diffBaseLeftX + stairOffset + wedgeCurve * 0.55 + velShift
-        }
-    }
-
-    private func obtainRowEntry(at index: Int, rankInSet: Int, targetLeftEdge: CGFloat) -> RowEntry {
-        let row = rows[index]
-        let key = rowKey(for: row)
-        let rowName = "row\(index)"
-
-        if let entry = rowEntries[key] {
-            entry.bannerSprite?.name = rowName
-            entry.mainSprite.name = rowName
-            switch row {
-            case let .set(set):
-                let expanded = (set.folder == selectedSet?.folder)
-                entry.node.zPosition = expanded ? 2.5 : (1.5 - CGFloat(index) * 0.0005)
-                let sig = "\(set.folder)|\(expanded)|\(set.isFavorite)|\(Settings.shared.romanized)|\(Int(targetLeftEdge.rounded()))"
-                if entry.overlaySig != sig {
-                    entry.overlaySig = sig
-                    entry.mainSprite.texture = renderSetOverlay(set: set, expanded: expanded, leftEdge: targetLeftEdge)
-                }
-            case let .diff(set, diff):
-                let selected = (diff.file == selectedDiff?.file)
-                entry.node.zPosition = selected ? 3.2 : (2.2 - CGFloat(index) * 0.0005)
-                let mapKey = "\(set.folder)/\(diff.file)"
-                let effectiveStars = AkatsukiPP.attributes(forMapKey: mapKey, mods: Mods.saved)?.stars ?? diff.shown
-                let starKey = Int((effectiveStars * 100).rounded())
-                let sig = "\(mapKey)|\(starKey)|\(selected)|\(bestMarkByMap[mapKey] ?? "-")|\(Int(targetLeftEdge.rounded()))"
-                if entry.overlaySig != sig {
-                    entry.overlaySig = sig
-                    entry.mainSprite.texture = renderDiffCard(set: set, diff: diff, selected: selected, leftEdge: targetLeftEdge)
-                }
-            }
-            return entry
-        }
-
-        let node = SKNode()
-        let entry: RowEntry
-        switch row {
-        case let .set(set):
-            let expanded = (set.folder == selectedSet?.folder)
-            node.zPosition = expanded ? 2.5 : (1.5 - CGFloat(index) * 0.0005)
+            node.zPosition = expanded ? 2.0 : 0.5 - CGFloat(index) * 0.0001
             let bgURL = backgroundURL(for: set)
-            let totalH = setCardH + shadowPad
-            let bannerSprite = SKSpriteNode(texture: bannerTexture(for: bgURL), size: CGSize(width: cardWidth, height: totalH))
-            bannerSprite.name = rowName
-            bannerSprite.position = CGPoint(x: 0, y: -shadowPad * 0.5)
+            let bannerSprite = SKSpriteNode(texture: bannerTexture(for: bgURL), size: CGSize(width: cardWidth, height: setCardH))
+            bannerSprite.name = "row\(index)"
             bannerSprite.zPosition = 0
             node.addChild(bannerSprite)
+            rowBanners[index] = (bannerSprite, bgURL?.path)
 
-            let overlayTex = renderSetOverlay(set: set, expanded: expanded, leftEdge: targetLeftEdge)
-            let overlaySprite = SKSpriteNode(texture: overlayTex, size: CGSize(width: cardWidth, height: totalH))
-            overlaySprite.name = rowName
-            overlaySprite.position = CGPoint(x: 0, y: -shadowPad * 0.5)
+            let overlayTex = renderSetOverlay(set: set, expanded: expanded, leftEdge: leftEdge)
+            let overlaySprite = SKSpriteNode(texture: overlayTex, size: CGSize(width: cardWidth, height: setCardH))
+            overlaySprite.name = "row\(index)"
             overlaySprite.zPosition = 0.5
             node.addChild(overlaySprite)
 
-            entry = RowEntry(key: key, node: node, bannerSprite: bannerSprite, mainSprite: overlaySprite)
-            entry.bannerPath = bgURL?.path
-            entry.overlaySig = "\(set.folder)|\(expanded)|\(set.isFavorite)|\(Settings.shared.romanized)|\(Int(targetLeftEdge.rounded()))"
-
         case let .diff(set, diff):
             let selected = (diff.file == selectedDiff?.file)
-            node.zPosition = selected ? 3.2 : (2.2 - CGFloat(index) * 0.0005)
-            let totalH = diffCardH + shadowPad
-            let cardTex = renderDiffCard(set: set, diff: diff, selected: selected, leftEdge: targetLeftEdge)
-            let cardSprite = SKSpriteNode(texture: cardTex, size: CGSize(width: cardWidth, height: totalH))
-            cardSprite.name = rowName
-            cardSprite.position = CGPoint(x: 0, y: -shadowPad * 0.5)
+            node.zPosition = selected ? 3.0 : 1.2 - CGFloat(index) * 0.0001
+            let cardTex = renderDiffCard(set: set, diff: diff, selected: selected, leftEdge: leftEdge)
+            let cardSprite = SKSpriteNode(texture: cardTex, size: CGSize(width: cardWidth, height: diffCardH))
+            cardSprite.name = "row\(index)"
             cardSprite.zPosition = 0
             node.addChild(cardSprite)
-
-            entry = RowEntry(key: key, node: node, bannerSprite: nil, mainSprite: cardSprite)
-            let mapKey = "\(set.folder)/\(diff.file)"
-            let effectiveStars = AkatsukiPP.attributes(forMapKey: mapKey, mods: Mods.saved)?.stars ?? diff.shown
-            let starKey = Int((effectiveStars * 100).rounded())
-            entry.overlaySig = "\(mapKey)|\(starKey)|\(selected)|\(bestMarkByMap[mapKey] ?? "-")|\(Int(targetLeftEdge.rounded()))"
         }
 
         list.addChild(node)
-        rowEntries[key] = entry
-        return entry
+        return node
     }
 
     private func firstVisibleRow(minCenter: CGFloat) -> Int {
@@ -1460,136 +1274,27 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
         return min(rowCenters.count - 1, lo + 1)
     }
 
-    private func layoutRows(dt: CGFloat = 0) {
-        guard !rows.isEmpty, rowCenters.count == rows.count else {
-            hasActiveRowAnimations = false
-            return
-        }
+    private func layoutRows() {
+        guard !rows.isEmpty, rowCenters.count == rows.count else { return }
         let focusY = size.height * 0.48
-        let margin = setCardH + 45
+        let margin = setCardH + 30
         let minCenter = focusY + scroll - (size.height + margin)
         let maxCenter = focusY + scroll + margin
         let first = firstVisibleRow(minCenter: minCenter)
         let last = lastVisibleRow(maxCenter: maxCenter)
 
-        var activeKeys = Set<RowKey>()
-        if first <= last {
-            activeKeys.reserveCapacity(last - first + 1)
-            for i in first...last { activeKeys.insert(rowKey(for: rows[i])) }
+        for (i, node) in rowNodes where i < first || i > last {
+            node.removeFromParent()
+            rowNodes[i] = nil
+            rowBanners[i] = nil
         }
-        for (k, entry) in rowEntries where !activeKeys.contains(k) {
-            entry.node.removeFromParent()
-            rowEntries.removeValue(forKey: k)
-        }
-        visibleRowIndices.removeAll(keepingCapacity: true)
-
-        guard first <= last else {
-            hasActiveRowAnimations = false
-            return
-        }
-
-        // Advance accordion expand progress smoothly at 120Hz
-        var stillAnimating = false
-        if let _ = expandingFolder, expandProgress < 1 {
-            if dt > 0 {
-                expandProgress = min(1, expandProgress + dt / 0.24)
-            }
-            if expandProgress >= 1 {
-                expandingFolder = nil
-            } else {
-                stillAnimating = true
-            }
-        }
-        // Cubic ease-out curve for crisp osu!lazer accordion unfolding
-        let invE = 1 - expandProgress
-        let easedExpand = 1 - invE * invE * invE
-        let springAlpha = dt > 0 ? min(1, dt * 18) : 1
-
-        // Find rank of each difficulty within its parent song set for staircase cascade
-        var diffRankStart = first
-        while diffRankStart > 0 {
-            if case .diff = rows[diffRankStart] { diffRankStart -= 1 } else { break }
-        }
-        var currentDiffRank = 0
-        for j in diffRankStart..<first {
-            if case .diff = rows[j] { currentDiffRank += 1 } else { currentDiffRank = 0 }
-        }
-
+        guard first <= last else { return }
         for i in first...last {
-            if case .diff = rows[i] {
-                currentDiffRank += 1
-            } else {
-                currentDiffRank = 0
-            }
-
-            let targetY = focusY + scroll - rowCenters[i]
-            let leftEdge = targetLeftEdge(for: i, rankInSet: currentDiffRank - 1, y: targetY)
-            let targetX = leftEdge + cardWidth / 2
-            let entry = obtainRowEntry(at: i, rankInSet: currentDiffRank - 1, targetLeftEdge: leftEdge)
-            visibleRowIndices[i] = entry.key
-
-            if !entry.initialized {
-                entry.initialized = true
-                if let folder = expandingFolder, case let .diff(s, _) = rows[i], s.folder == folder, easedExpand < 0.999 {
-                    // Accordion unfold: newly expanded difficulties emerge from behind the song card & slide left
-                    let stagger = max(0, min(1, (easedExpand - CGFloat(min(5, currentDiffRank - 1)) * 0.045) / 0.78))
-                    entry.currentX = targetX + (1 - stagger) * 52 * uiK
-                    entry.currentY = expandAnchorY + (targetY - expandAnchorY) * stagger
-                    entry.currentAlpha = 0.15 + 0.85 * stagger
-                } else {
-                    entry.currentX = targetX
-                    entry.currentY = targetY
-                    entry.currentAlpha = 1
-                }
-            } else if dt > 0 {
-                // Smooth horizontal spring slide & vertical accordion follow
-                let dx = targetX - entry.currentX
-                let dy = targetY - entry.currentY
-                if abs(dx) > 0.25 {
-                    entry.currentX += dx * springAlpha
-                    stillAnimating = true
-                } else {
-                    entry.currentX = targetX
-                }
-                if abs(dy) > 0.25 && expandingFolder != nil {
-                    entry.currentY += dy * springAlpha
-                    stillAnimating = true
-                } else {
-                    entry.currentY = targetY
-                }
-                if entry.currentAlpha < 0.995 {
-                    entry.currentAlpha = min(1, entry.currentAlpha + dt * 6.5)
-                    stillAnimating = true
-                } else {
-                    entry.currentAlpha = 1
-                }
-            } else {
-                entry.currentX = targetX
-                entry.currentY = targetY
-                entry.currentAlpha = 1
-            }
-
-            // Touch-press tactile indent & subtle scale feedback
-            let pressTarget: CGFloat = entry.pressed ? 1 : 0
-            if abs(pressTarget - entry.pressProgress) > 0.01 {
-                entry.pressProgress += (pressTarget - entry.pressProgress) * (dt > 0 ? min(1, dt * 24) : 1)
-                stillAnimating = true
-            } else {
-                entry.pressProgress = pressTarget
-            }
-
-            let pressShiftX = entry.pressProgress * 7 * uiK
-            let pressScale = 1.0 - entry.pressProgress * 0.014
-            entry.node.position = CGPoint(x: entry.currentX + pressShiftX, y: entry.currentY)
-            if abs(entry.node.xScale - pressScale) > 0.0005 {
-                entry.node.setScale(pressScale)
-            }
-            if abs(entry.node.alpha - entry.currentAlpha) > 0.005 {
-                entry.node.alpha = entry.currentAlpha
-            }
+            let node = rowNodes[i] ?? { let n = makeRow(i); rowNodes[i] = n; return n }()
+            let y = focusY + scroll - rowCenters[i]
+            let leftEdge = rowLeftEdge(for: i)
+            node.position = CGPoint(x: leftEdge + cardWidth / 2, y: y)
         }
-
-        hasActiveRowAnimations = stillAnimating
     }
 
     private func clampScroll() {
@@ -1604,21 +1309,13 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
     override func update(_ currentTime: TimeInterval) {
         let dt = lastTime == 0 ? 0 : min(0.05, currentTime - lastTime)
         lastTime = currentTime
-        var listMoved = dragging && startedOnList
-
         if !dragging {
             if let target = scrollTarget {
-                let prev = scroll
-                scroll += (target - scroll) * min(1, CGFloat(dt) * 11)
-                if abs(target - scroll) < 0.4 { scroll = target; scrollTarget = nil }
-                if abs(scroll - prev) > 0.05 { listMoved = true }
-            } else if abs(velocity) > 3 {
+                scroll += (target - scroll) * min(1, CGFloat(dt) * 10)
+                if abs(target - scroll) < 0.5 { scroll = target; scrollTarget = nil }
+            } else if abs(velocity) > 5 {
                 scroll += velocity * CGFloat(dt)
                 velocity *= 0.94
-                listMoved = true
-            } else if velocity != 0 {
-                velocity = 0
-                listMoved = true
             }
             if abs(scoreVelocity) > 5 {
                 scoreScroll += scoreVelocity * CGFloat(dt)
@@ -1627,12 +1324,7 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
         }
         clampScroll()
         clampScoreScroll()
-
-        // Idle sleep gate: skip per-frame carousel math when completely at rest (0% idle CPU/GPU overhead)
-        if listMoved || needsCarouselLayout || hasActiveRowAnimations {
-            needsCarouselLayout = false
-            layoutRows(dt: CGFloat(dt))
-        }
+        layoutRows()
     }
 
     // MARK: touches & long-press deletion
@@ -1674,17 +1366,13 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
             let isButton = hit.contains { !$0.hasPrefix("row") && !$0.hasPrefix("scoreRow_") }
             if !isButton {
                 let candidates = hit.compactMap { name -> (Int, CGFloat)? in
-                    guard name.hasPrefix("row"), let i = Int(name.dropFirst(3)),
-                          let key = visibleRowIndices[i], let entry = rowEntries[key] else { return nil }
-                    return (i, abs(entry.node.position.y - p.y))
+                    guard name.hasPrefix("row"), let i = Int(name.dropFirst(3)), let node = rowNodes[i] else { return nil }
+                    return (i, abs(node.position.y - p.y))
                 }
                 if let idx = candidates.min(by: { $0.1 < $1.1 })?.0, idx >= 0, idx < rows.count {
                     longPressRowIndex = idx
                     pressHaptic.prepare()
-                    if let key = visibleRowIndices[idx], let entry = rowEntries[key] {
-                        entry.pressed = true
-                        hasActiveRowAnimations = true
-                    }
+                    rowNodes[idx]?.run(.scale(to: 0.97, duration: 0.12), withKey: "rowPressScale")
                     run(.sequence([
                         .wait(forDuration: 0.45),
                         .run { [weak self] in self?.handleRowLongPress() }
@@ -1764,10 +1452,7 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
         removeAction(forKey: "scoreLongPress")
         removeAction(forKey: "rowLongPress")
         if let rowIdx = longPressRowIndex {
-            if let key = visibleRowIndices[rowIdx], let entry = rowEntries[key] {
-                entry.pressed = false
-                hasActiveRowAnimations = true
-            }
+            rowNodes[rowIdx]?.run(.scale(to: 1.0, duration: 0.1), withKey: "rowPressScale")
             longPressRowIndex = nil
         }
         if let idx = longPressIndex {
@@ -1779,10 +1464,7 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
     private func handleRowLongPress() {
         guard let idx = longPressRowIndex, idx >= 0, idx < rows.count, !dragging else { return }
         longPressTriggered = true
-        if let key = visibleRowIndices[idx], let entry = rowEntries[key] {
-            entry.pressed = false
-            hasActiveRowAnimations = true
-        }
+        rowNodes[idx]?.run(.scale(to: 1.0, duration: 0.1), withKey: "rowPressScale")
         longPressRowIndex = nil
         pressHaptic.impactOccurred()
         Sounds.shared.play("menuclick")
@@ -1970,9 +1652,8 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
         }
         // Rows overlap a little: take the one whose centre is closest.
         let candidates = hit.compactMap { name -> (Int, CGFloat)? in
-            guard name.hasPrefix("row"), let i = Int(name.dropFirst(3)),
-                  let key = visibleRowIndices[i], let entry = rowEntries[key] else { return nil }
-            return (i, abs(entry.node.position.y - p.y))
+            guard name.hasPrefix("row"), let i = Int(name.dropFirst(3)), let node = rowNodes[i] else { return nil }
+            return (i, abs(node.position.y - p.y))
         }
         guard let index = candidates.min(by: { $0.1 < $1.1 })?.0 else { return }
         switch rows[index] {
