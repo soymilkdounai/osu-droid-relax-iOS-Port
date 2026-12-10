@@ -110,7 +110,8 @@ final class GameScene: SKScene {
     private var nextPrebake = 0
     private var spawnZ: CGFloat = 580
     private var active: [ObjectNode] = []
-    private let sliderPrebaker = SliderPrebaker()
+    private let memProfile = RenderMemoryProfile.current
+    private let sliderPrebaker = SliderPrebaker(profile: RenderMemoryProfile.current)
     private var sliderBreaks = 0
     private var autoIndex = 0
     private var lastCursor = CGPoint.zero
@@ -363,6 +364,10 @@ final class GameScene: SKScene {
 
         // Pre-resolve shared textures and sprite specs before gameplay starts.
         objectResources = ObjectResources.build(cfg: cfg)
+        leadIn = max(1500, diff.preempt - (map.objects.first?.time ?? 0) + 500)
+        // Kick off opening slider prebaking immediately so background cores bake while textures/audio/video load.
+        prebakeUpcomingSliders(now: -leadIn)
+
         followPointSpec = Assets.textureAndSize("followpoint")
         if cachedLighting { lightingSpec = Assets.textureAndSize("lighting") }
         for result in [50, 100, 300] {
@@ -376,8 +381,9 @@ final class GameScene: SKScene {
             judgementSpecs[jName] = Assets.textureAndSize(jName)
         }
         let defaultJSpec = judgementSpecs["hit300"] ?? Assets.textureAndSize("hit300")
-        judgementPool.reserveCapacity(32)
-        for _ in 0..<32 {
+        let jPoolCount = memProfile.judgementPoolSize
+        judgementPool.reserveCapacity(jPoolCount)
+        for _ in 0..<jPoolCount {
             let sprite = SKSpriteNode(texture: defaultJSpec.0, size: defaultJSpec.1)
             sprite.zPosition = 1260
             sprite.isHidden = true
@@ -386,8 +392,9 @@ final class GameScene: SKScene {
         }
 
         let defaultPSpec = particleSpecs[300] ?? particleSpecs[100] ?? particleSpecs[50] ?? Assets.textureAndSize("particle300")
-        particlePool.reserveCapacity(90)
-        for _ in 0..<90 {
+        let pPoolCount = memProfile.particlePoolSize
+        particlePool.reserveCapacity(pPoolCount)
+        for _ in 0..<pPoolCount {
             let dot = SKSpriteNode(texture: defaultPSpec.0, size: defaultPSpec.1)
             dot.zPosition = 1230
             dot.isHidden = true
@@ -398,8 +405,9 @@ final class GameScene: SKScene {
         // Pre-allocate cursor trail ring buffer so 120Hz cursor movement allocates zero nodes.
         if cachedCursorTrail {
             let spec = Assets.textureAndSize("cursortrail")
-            trailPool.reserveCapacity(48)
-            for _ in 0..<48 {
+            let tPoolCount = memProfile.trailPoolSize
+            trailPool.reserveCapacity(tPoolCount)
+            for _ in 0..<tPoolCount {
                 let dot = SKSpriteNode(texture: spec.0, size: spec.1)
                 dot.setScale(cachedCursorScale)
                 dot.zPosition = 1780
@@ -450,6 +458,8 @@ final class GameScene: SKScene {
                                                name: UIApplication.willResignActiveNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(pauseGame),
                                                name: AVAudioSession.interruptionNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(handleMemoryWarning),
+                                               name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
     }
 
     private func collectBeatmapSounds() -> [String] {
@@ -599,7 +609,7 @@ final class GameScene: SKScene {
         }
 
         let item = AVPlayerItem(asset: asset)
-        item.preferredForwardBufferDuration = 1.0
+        item.preferredForwardBufferDuration = memProfile.videoForwardBufferSeconds
         for playerTrack in item.tracks where playerTrack.assetTrack?.mediaType == .audio {
             playerTrack.isEnabled = false
         }
@@ -1014,23 +1024,25 @@ final class GameScene: SKScene {
         }
     }
 
-    /// Pre-bakes full slider textures on a background thread ~2.5s before sliders appear on screen.
+    /// Pre-bakes full slider textures on background threads ahead of screen arrival, scaled by device RAM.
     private func prebakeUpcomingSliders(now: Double) {
         guard let res = objectResources else { return }
         if nextPrebake < nextObject {
             nextPrebake = nextObject
             sliderPrebaker.pruneBefore(nextObject)
         }
-        let horizon = now + diff.preempt + 2500
-        let maxIndex = min(map.objects.count, nextObject + 14)
+        let horizon = now + diff.preempt + memProfile.prebakeHorizonMs
+        let maxIndex = min(map.objects.count, nextObject + memProfile.prebakeMaxLookaheadObjects)
         let palette = comboPalette
         let paletteCount = max(1, palette.count)
         let borderSize = 122 * objectScale
         let trackSize = 110 * objectScale
         let borderCG = res.sliderBorder.withAlphaComponent(1.0).cgColor
         let overrideTrackCG = res.sliderTrackOverride?.withAlphaComponent(0.68).cgColor
+        let fullMaxPixel = memProfile.sliderFullMaxPixelSide
 
         while nextPrebake < maxIndex, map.objects[nextPrebake].time <= horizon {
+            if !sliderPrebaker.hasBudget { break }
             let idx = nextPrebake
             nextPrebake += 1
             let obj = map.objects[idx]
@@ -1051,9 +1063,15 @@ final class GameScene: SKScene {
                 trackSize: trackSize,
                 borderColor: borderCG,
                 trackColor: trackCG,
-                renderScale: res.sliderRenderScale
+                renderScale: res.sliderRenderScale,
+                maxPixelSide: fullMaxPixel
             )
         }
+    }
+
+    @objc private func handleMemoryWarning() {
+        sliderPrebaker.trimForMemoryWarning()
+        nextPrebake = nextObject
     }
 
     /// Assigns strictly decreasing integer zPositions (step = 2.0) inside [100, 580] so earlier objects
