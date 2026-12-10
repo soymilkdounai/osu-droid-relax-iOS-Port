@@ -97,6 +97,8 @@ final class ObjectNode: SKNode {
     let convert: (CGPoint) -> CGPoint
 
     let head = SKNode()
+    private let headRing = SKNode()
+    private var headDigits: SKNode?
     let approach: SKSpriteNode
     var headPosition: CGPoint { head.position }
 
@@ -136,6 +138,7 @@ final class ObjectNode: SKNode {
     private var followVisible = false
 
     var headJudged = false
+    private var headWasHit = false
     /// Result of a manual tap on the head, waiting to be processed.
     var pendingResult: Int?
     var hits = 0
@@ -149,6 +152,15 @@ final class ObjectNode: SKNode {
     var lastAngle: [ObjectIdentifier: CGFloat] = [:]
     var bonusSpins = 0
 
+    private static let headRingHitAction: SKAction = {
+        let expand = SKAction.scale(to: 1.4, duration: 0.24)
+        expand.timingMode = .easeOut
+        let fade = SKAction.fadeOut(withDuration: 0.24)
+        fade.timingMode = .easeOut
+        return .group([expand, fade])
+    }()
+    private static let headDigitsHitAction = SKAction.fadeOut(withDuration: 0.06)
+    private static let finishCircleHitAction = SKAction.sequence([.wait(forDuration: 0.24), .removeFromParent()])
     private static let finishHitAction = SKAction.sequence([.fadeOut(withDuration: 0.2), .removeFromParent()])
     private static let finishMissAction = SKAction.sequence([.fadeOut(withDuration: 0.12), .removeFromParent()])
     private static let headMissAction = SKAction.fadeOut(withDuration: 0.1)
@@ -224,14 +236,16 @@ final class ObjectNode: SKNode {
         let circle = SKSpriteNode(texture: circleSpec.0, size: circleSpec.1)
         circle.color = color
         circle.colorBlendFactor = 1
-        head.addChild(circle)
+        headRing.addChild(circle)
 
         let overlay = SKSpriteNode(texture: overlaySpec.0, size: overlaySpec.1)
         overlay.zPosition = 0.1
-        head.addChild(overlay)
+        headRing.addChild(overlay)
+        head.addChild(headRing)
 
         let digits = Self.makeComboDigits(object.comboNumber, digits: res.digits)
         digits.zPosition = 0.2
+        headDigits = digits
         head.addChild(digits)
         head.position = convert(object.position)
         head.setScale(scale)
@@ -660,7 +674,9 @@ final class ObjectNode: SKNode {
     }
 
     func headHit() {
-        head.run(.group([.scale(to: scale * 1.4, duration: 0.15), .fadeOut(withDuration: 0.15)]))
+        headWasHit = true
+        headRing.run(Self.headRingHitAction)
+        headDigits?.run(Self.headDigitsHitAction)
         approach.isHidden = true
         approachActive = false
     }
@@ -686,12 +702,18 @@ final class ObjectNode: SKNode {
 
     /// Plays the exit animation, then removes the node.
     func finish(hit: Bool) {
+        followVisible = false
         if object.kind.isCircleOnly {
-            if hit { head.run(.scale(to: scale * 1.4, duration: 0.2)) }
             approach.isHidden = true
             approachActive = false
+            if headWasHit {
+                // headHit() already animates headRing (240ms expand+fade) and headDigits (60ms fast vanish).
+                run(Self.finishCircleHitAction)
+            } else {
+                run(Self.finishMissAction)
+            }
+            return
         }
-        followVisible = false
         run(hit ? Self.finishHitAction : Self.finishMissAction)
     }
 }
