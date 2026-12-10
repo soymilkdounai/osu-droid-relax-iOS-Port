@@ -707,9 +707,9 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
             (4.20, 1.00, 0.50, 0.41),
             (4.90, 1.00, 0.31, 0.44),
             (5.80, 0.78, 0.27, 0.72),
-            (6.70, 0.40, 0.39, 0.87),
-            (7.70, 0.19, 0.17, 0.68),
-            (9.00, 0.24, 0.16, 0.46)
+            (6.70, 0.40, 0.38, 0.87),
+            (7.70, 0.09, 0.08, 0.56),
+            (9.00, 0.00, 0.00, 0.00)
         ]
         if stars <= stops[0].0 {
             return UIColor(red: stops[0].1, green: stops[0].2, blue: stops[0].3, alpha: 1)
@@ -745,13 +745,31 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
     }
 
     private static func pillTextColor(for stars: Double, bg: UIColor) -> UIColor {
-        if stars >= 6.8 {
-            return UIColor(red: 1.0, green: 0.88, blue: 0.42, alpha: 1)
-        }
         var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
         bg.getRed(&r, green: &g, blue: &b, alpha: &a)
         let lum = 0.299 * r + 0.587 * g + 0.114 * b
         return lum > 0.56 ? UIColor(red: 0.08, green: 0.09, blue: 0.13, alpha: 1) : .white
+    }
+
+    private static func gradeBadgeStyle(for mark: String) -> (bg: UIColor, fg: UIColor) {
+        switch mark {
+        case "XH":
+            return (UIColor(red: 0.86, green: 0.94, blue: 1.00, alpha: 1), UIColor(red: 0.11, green: 0.16, blue: 0.24, alpha: 1))
+        case "X":
+            return (UIColor(red: 1.00, green: 0.89, blue: 0.42, alpha: 1), UIColor(red: 0.30, green: 0.21, blue: 0.04, alpha: 1))
+        case "SH":
+            return (UIColor(red: 0.78, green: 0.89, blue: 0.98, alpha: 1), UIColor(red: 0.11, green: 0.16, blue: 0.24, alpha: 1))
+        case "S":
+            return (UIColor(red: 1.00, green: 0.84, blue: 0.35, alpha: 1), UIColor(red: 0.30, green: 0.20, blue: 0.04, alpha: 1))
+        case "A":
+            return (UIColor(red: 0.50, green: 0.91, blue: 0.48, alpha: 1), UIColor(red: 0.09, green: 0.26, blue: 0.09, alpha: 1))
+        case "B":
+            return (UIColor(red: 0.44, green: 0.76, blue: 1.00, alpha: 1), UIColor(red: 0.07, green: 0.18, blue: 0.32, alpha: 1))
+        case "C":
+            return (UIColor(red: 1.00, green: 0.62, blue: 0.44, alpha: 1), UIColor(red: 0.32, green: 0.14, blue: 0.07, alpha: 1))
+        default:
+            return (UIColor(red: 1.00, green: 0.43, blue: 0.45, alpha: 1), UIColor(red: 0.32, green: 0.07, blue: 0.09, alpha: 1))
+        }
     }
 
     private static func roundedLeftPath(in rect: CGRect, radius: CGFloat) -> UIBezierPath {
@@ -835,9 +853,11 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
                 let s = max(sx, sy)
                 let w = image.size.width * s
                 let h = image.size.height * s
-                // Bias artwork slightly right so subjects shine clearly on the right half like osu!lazer
-                let drawRect = CGRect(x: (size.width - w) * 0.5 + size.width * 0.05, y: (size.height - h) * 0.5, width: w, height: h)
+                let drawRect = CGRect(x: (size.width - w) * 0.5, y: (size.height - h) * 0.5, width: w, height: h)
                 image.draw(in: drawRect)
+                // Light uniform tint only (no left-side black gradient) so full artwork shows edge-to-edge
+                cg.setFillColor(UIColor(white: 0, alpha: 0.22).cgColor)
+                cg.fill(rect)
             } else {
                 // Clean diagonal slate-blue fallback shimmer when a beatmap has no BG image
                 let cs = CGColorSpaceCreateDeviceRGB()
@@ -848,19 +868,6 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
                 if let g = CGGradient(colorsSpace: cs, colors: cols, locations: [0, 1]) {
                     cg.drawLinearGradient(g, start: .zero, end: CGPoint(x: size.width, y: size.height), options: [])
                 }
-            }
-
-            // Signature osu!lazer smooth horizontal dark scrim so left text is crisp while right art stays vivid
-            let cs = CGColorSpaceCreateDeviceRGB()
-            let scrimColors = [
-                UIColor(red: 0.055, green: 0.062, blue: 0.095, alpha: 0.94).cgColor,
-                UIColor(red: 0.060, green: 0.068, blue: 0.105, alpha: 0.84).cgColor,
-                UIColor(red: 0.070, green: 0.080, blue: 0.120, alpha: 0.34).cgColor,
-                UIColor(red: 0.060, green: 0.070, blue: 0.110, alpha: 0.16).cgColor
-            ] as CFArray
-            if let grad = CGGradient(colorsSpace: cs, colors: scrimColors, locations: [0.0, 0.40, 0.72, 1.0]) {
-                cg.drawLinearGradient(grad, start: CGPoint(x: 0, y: size.height / 2),
-                                      end: CGPoint(x: size.width, y: size.height / 2), options: [])
             }
 
             // Subtle top highlight hairline
@@ -912,9 +919,9 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
             let titleStyle = NSMutableParagraphStyle()
             titleStyle.lineBreakMode = .byTruncatingTail
             let shadow = NSShadow()
-            shadow.shadowColor = UIColor(white: 0, alpha: 0.72)
+            shadow.shadowColor = UIColor(white: 0, alpha: 0.92)
             shadow.shadowOffset = CGSize(width: 0, height: 1.5)
-            shadow.shadowBlurRadius = 3
+            shadow.shadowBlurRadius = 4.5
 
             // Line 1: Bold Song Title
             let titleStr = (set.isFavorite ? "★ " : "") + set.displayTitle()
@@ -984,10 +991,17 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
             let maxBars = min(14, sortedDiffs.count)
             for idx in 0..<maxBars {
                 if barX + barW > safeRightX - 10 * k { break }
-                let col = Self.lazerStarColor(for: sortedDiffs[idx].shown)
+                let dStars = sortedDiffs[idx].shown
+                let col = Self.lazerStarColor(for: dStars)
                 let barRect = CGRect(x: barX, y: rowY + (pillH - barH) / 2, width: barW, height: barH)
+                let barPath = UIBezierPath(roundedRect: barRect, cornerRadius: barW / 2)
                 cg.setFillColor(col.cgColor)
-                UIBezierPath(roundedRect: barRect, cornerRadius: barW / 2).fill()
+                barPath.fill()
+                if dStars >= 8.3 {
+                    barPath.lineWidth = 0.8 * k
+                    UIColor(white: 1.0, alpha: 0.55).setStroke()
+                    barPath.stroke()
+                }
                 barX += barW + barGap
             }
             if sortedDiffs.count > maxBars {
@@ -1070,55 +1084,33 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
                 cg.fill(CGRect(x: capW, y: 0, width: size.width - capW, height: 1.5 * k))
             }
 
-            // Right-side elements: optional Play pill when selected + best local grade badge
-            var contentRightLimit = safeRightX - 8 * k
-            if selected {
-                let playText = L10n.t("▶ 开始", "▶ PLAY")
-                let playAttrs: [NSAttributedString.Key: Any] = [
-                    .font: UIFont.systemFont(ofSize: 12 * k, weight: .heavy),
-                    .foregroundColor: pillFg
-                ]
-                let pSize = NSString(string: playText).size(withAttributes: playAttrs)
-                let pW = pSize.width + 18 * k
-                let pH = 24 * k
-                let pRect = CGRect(x: contentRightLimit - pW, y: (size.height - pH) / 2, width: pW, height: pH)
-                cg.setFillColor(starCol.cgColor)
-                UIBezierPath(roundedRect: pRect, cornerRadius: pH / 2).fill()
-                NSString(string: playText).draw(
-                    at: CGPoint(x: pRect.midX - pSize.width / 2, y: pRect.midY - pSize.height / 2),
-                    withAttributes: playAttrs
-                )
-                contentRightLimit = pRect.minX - 8 * k
-            }
+            let contentRightLimit = safeRightX - 8 * k
+            var textLeft = capW + 12 * k
 
+            // Far-left osu!lazer style filled grade capsule pill (when local score exists)
             if let mark = bestMark {
                 let gradeText = Self.displayMark(mark)
-                let gradeCol = Self.markColor(mark)
+                let style = Self.gradeBadgeStyle(for: mark)
                 let gradeAttrs: [NSAttributedString.Key: Any] = [
-                    .font: UIFont.systemFont(ofSize: 13.5 * k, weight: .heavy),
-                    .foregroundColor: gradeCol
+                    .font: UIFont.systemFont(ofSize: 14.5 * k, weight: .heavy),
+                    .foregroundColor: style.fg
                 ]
                 let gSize = NSString(string: gradeText).size(withAttributes: gradeAttrs)
-                let gW = max(28 * k, gSize.width + 12 * k)
-                let gH = 22 * k
-                let gRect = CGRect(x: contentRightLimit - gW, y: (size.height - gH) / 2, width: gW, height: gH)
-                cg.setFillColor(UIColor(red: 0.06, green: 0.07, blue: 0.11, alpha: 0.72).cgColor)
-                UIBezierPath(roundedRect: gRect, cornerRadius: 6 * k).fill()
-                let gStroke = UIBezierPath(roundedRect: gRect, cornerRadius: 6 * k)
-                gStroke.lineWidth = 1.0 * k
-                gradeCol.withAlphaComponent(0.55).setStroke()
-                gStroke.stroke()
+                let gH = 26 * k
+                let gW = max(42 * k, gSize.width + 18 * k)
+                let gRect = CGRect(x: capW + 10 * k, y: (size.height - gH) / 2, width: gW, height: gH)
+                cg.setFillColor(style.bg.cgColor)
+                UIBezierPath(roundedRect: gRect, cornerRadius: gH / 2).fill()
                 NSString(string: gradeText).draw(
                     at: CGPoint(x: gRect.midX - gSize.width / 2, y: gRect.midY - gSize.height / 2),
                     withAttributes: gradeAttrs
                 )
-                contentRightLimit = gRect.minX - 8 * k
+                textLeft = gRect.maxX + 10 * k
             }
 
-            let textLeft = capW + 12 * k
             let textMaxW = max(100 * k, contentRightLimit - textLeft)
 
-            // Top line: Bold Difficulty Name + muted "谱师: Creator"
+            // Top line: Bold Difficulty Name + muted "谱师：Creator"
             let topY = 8 * k
             let diffFont = UIFont.systemFont(ofSize: 16.5 * k, weight: .bold)
             let mapperFont = UIFont.systemFont(ofSize: 12 * k, weight: .medium)
@@ -1144,7 +1136,7 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
             ))
             fullLine.draw(in: CGRect(x: textLeft, y: topY, width: textMaxW, height: 22 * k))
 
-            // Bottom line: Star rating capsule pill ("★ 5.59") + mini star icons row
+            // Bottom line: Star rating capsule pill ("★ 6.81") + mini star icons row
             let botY = 33.5 * k
             let pillH = 18.5 * k
             let starStr = String(format: "★ %.2f", effectiveStars)
@@ -1155,14 +1147,23 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
             let sSize = NSString(string: starStr).size(withAttributes: starAttrs)
             let pillW = max(56 * k, sSize.width + 16 * k)
             let pillRect = CGRect(x: textLeft, y: botY, width: pillW, height: pillH)
+            let pillPath = UIBezierPath(roundedRect: pillRect, cornerRadius: pillH / 2)
             cg.setFillColor(starCol.cgColor)
-            UIBezierPath(roundedRect: pillRect, cornerRadius: pillH / 2).fill()
+            pillPath.fill()
+            if effectiveStars >= 8.3 {
+                pillPath.lineWidth = 0.9 * k
+                UIColor(white: 1.0, alpha: 0.42).setStroke()
+                pillPath.stroke()
+            }
             NSString(string: starStr).draw(
                 at: CGPoint(x: pillRect.midX - sSize.width / 2, y: pillRect.midY - sSize.height / 2),
                 withAttributes: starAttrs
             )
 
-            // Mini star dots / stars (1..10) right next to the pill
+            // Mini star icons / dots (1..10) right next to the pill
+            let miniStarColor = effectiveStars >= 8.3
+                ? UIColor(white: 0.94, alpha: 0.92)
+                : starCol
             let starCenterY = botY + pillH / 2
             var sx = pillRect.maxX + 12 * k
             let stepX = 12.5 * k
@@ -1173,14 +1174,14 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
                 if sx + 6 * k > contentRightLimit { break }
                 if m < fullStars {
                     Self.drawMiniStar(in: cg, center: CGPoint(x: sx, y: starCenterY),
-                                      outerR: 5.0 * k, innerR: 2.2 * k, color: starCol)
+                                      outerR: 5.0 * k, innerR: 2.2 * k, color: miniStarColor)
                 } else if m == fullStars && fracStar > 0.15 {
                     let fracScale = CGFloat(0.55 + 0.45 * fracStar)
                     Self.drawMiniStar(in: cg, center: CGPoint(x: sx, y: starCenterY),
                                       outerR: 5.0 * k * fracScale, innerR: 2.2 * k * fracScale,
-                                      color: starCol.withAlphaComponent(CGFloat(0.45 + 0.55 * fracStar)))
+                                      color: miniStarColor.withAlphaComponent(CGFloat(0.45 + 0.55 * fracStar)))
                 } else {
-                    cg.setFillColor(starCol.withAlphaComponent(selected ? 0.24 : 0.16).cgColor)
+                    cg.setFillColor(miniStarColor.withAlphaComponent(selected ? 0.24 : 0.16).cgColor)
                     cg.addArc(center: CGPoint(x: sx, y: starCenterY), radius: 1.6 * k,
                               startAngle: 0, endAngle: .pi * 2, clockwise: false)
                     cg.fillPath()
@@ -1192,9 +1193,16 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
             let inset: CGFloat = selected ? 1.2 * k : 0.6 * k
             let borderPath = Self.roundedLeftPath(in: rect.insetBy(dx: inset, dy: inset), radius: cornerR)
             borderPath.lineWidth = selected ? 2.4 * k : 1.0 * k
-            let borderColor = selected
-                ? Self.blendColor(starCol, with: .white, amount: 0.45)
-                : starCol.withAlphaComponent(0.36)
+            let borderColor: UIColor
+            if effectiveStars >= 8.3 {
+                borderColor = selected
+                    ? UIColor(white: 1.0, alpha: 0.88)
+                    : UIColor(white: 1, alpha: 0.24)
+            } else {
+                borderColor = selected
+                    ? Self.blendColor(starCol, with: .white, amount: 0.45)
+                    : starCol.withAlphaComponent(0.36)
+            }
             borderColor.setStroke()
             borderPath.stroke()
         }
