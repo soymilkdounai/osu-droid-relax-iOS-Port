@@ -46,7 +46,12 @@ final class ModsSheetController: UIViewController, UITextFieldDelegate {
     private let rankedPillLabel = UILabel()
     private let scoreMultLabel = UILabel()
 
-    private let columnWidth: CGFloat = 236
+    private var columnWidthConstraints: [NSLayoutConstraint] = []
+    private var topBarLeadingConstraint: NSLayoutConstraint?
+    private var topBarTrailingConstraint: NSLayoutConstraint?
+    private var bottomStatsLeadingConstraint: NSLayoutConstraint?
+    private var bottomRightTrailingConstraint: NSLayoutConstraint?
+    private var lastAppliedBoundsSize: CGSize = .zero
 
     override init(nibName nibNameOrNil: String?, bundle nibBundleOrNil: Bundle?) {
         super.init(nibName: nibNameOrNil, bundle: nibBundleOrNil)
@@ -66,12 +71,13 @@ final class ModsSheetController: UIViewController, UITextFieldDelegate {
     override func viewDidLoad() {
         super.viewDidLoad()
         overrideUserInterfaceStyle = .dark
-        view.backgroundColor = UIColor(red: 0.05, green: 0.055, blue: 0.08, alpha: 0.90)
+        view.backgroundColor = UIColor(red: 0.05, green: 0.055, blue: 0.08, alpha: 0.94)
 
         let topBar = buildTopBar()
         let bottomBar = buildBottomBar()
 
         horizontalScroll.translatesAutoresizingMaskIntoConstraints = false
+        horizontalScroll.contentInsetAdjustmentBehavior = .never
         horizontalScroll.showsHorizontalScrollIndicator = true
         horizontalScroll.showsVerticalScrollIndicator = false
         horizontalScroll.alwaysBounceHorizontal = true
@@ -80,7 +86,7 @@ final class ModsSheetController: UIViewController, UITextFieldDelegate {
         view.addSubview(horizontalScroll)
 
         columnsStack.axis = .horizontal
-        columnsStack.spacing = 12
+        columnsStack.spacing = 10
         columnsStack.alignment = .fill
         columnsStack.translatesAutoresizingMaskIntoConstraints = false
         horizontalScroll.addSubview(columnsStack)
@@ -92,21 +98,26 @@ final class ModsSheetController: UIViewController, UITextFieldDelegate {
             columnsStack.addArrangedSubview(col)
         }
 
-        let safe = view.safeAreaLayoutGuide
+        let topLead = topBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 24)
+        let topTrail = topBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -24)
+        topBarLeadingConstraint = topLead
+        topBarTrailingConstraint = topTrail
+
         NSLayoutConstraint.activate([
-            topBar.topAnchor.constraint(equalTo: safe.topAnchor, constant: 8),
-            topBar.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: 14),
-            topBar.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -14),
-            topBar.heightAnchor.constraint(equalToConstant: 44),
+            topBar.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 6),
+            topLead,
+            topTrail,
+            topBar.heightAnchor.constraint(equalToConstant: 40),
 
             bottomBar.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             bottomBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             bottomBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
 
-            horizontalScroll.topAnchor.constraint(equalTo: topBar.bottomAnchor, constant: 10),
-            horizontalScroll.bottomAnchor.constraint(equalTo: bottomBar.topAnchor, constant: -8),
-            horizontalScroll.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: 12),
-            horizontalScroll.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -12),
+            // Full-bleed edge-to-edge horizontal scroll so columns never clip against empty side margins
+            horizontalScroll.topAnchor.constraint(equalTo: topBar.bottomAnchor, constant: 8),
+            horizontalScroll.bottomAnchor.constraint(equalTo: bottomBar.topAnchor, constant: -6),
+            horizontalScroll.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            horizontalScroll.trailingAnchor.constraint(equalTo: view.trailingAnchor),
 
             columnsStack.topAnchor.constraint(equalTo: horizontalScroll.contentLayoutGuide.topAnchor),
             columnsStack.bottomAnchor.constraint(equalTo: horizontalScroll.contentLayoutGuide.bottomAnchor),
@@ -117,6 +128,43 @@ final class ModsSheetController: UIViewController, UITextFieldDelegate {
 
         rebuildPresetsList()
         refreshAll()
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        let size = view.bounds.size
+        guard size.width > 0, size.height > 0 else { return }
+
+        // Keep top/bottom bars clear of rounded corners without wasting 75pt on each side
+        let leftSafe = view.safeAreaInsets.left
+        let rightSafe = view.safeAreaInsets.right
+        let barLeft = max(16, min(leftSafe * 0.55, 34))
+        let barRight = max(16, min(rightSafe * 0.55, 34))
+        topBarLeadingConstraint?.constant = barLeft
+        topBarTrailingConstraint?.constant = -barRight
+        bottomStatsLeadingConstraint?.constant = barLeft
+        bottomRightTrailingConstraint?.constant = -barRight
+
+        // Edge-to-edge horizontal scroll with light resting inset so columns fill the full screen width
+        let scrollLeft = max(12, min(leftSafe * 0.45, 28))
+        let scrollRight = max(12, min(rightSafe * 0.45, 28))
+        let desiredInset = UIEdgeInsets(top: 0, left: scrollLeft, bottom: 0, right: scrollRight)
+        if horizontalScroll.contentInset != desiredInset {
+            let wasAtStart = abs(horizontalScroll.contentOffset.x + horizontalScroll.contentInset.left) < 2
+            horizontalScroll.contentInset = desiredInset
+            horizontalScroll.scrollIndicatorInsets = desiredInset
+            if wasAtStart {
+                horizontalScroll.contentOffset.x = -scrollLeft
+            }
+        }
+
+        // Responsive column width: ~3.6 columns across iPhone landscape, ~4+ on iPad (matches lazer proportions)
+        if size != lastAppliedBoundsSize {
+            lastAppliedBoundsSize = size
+            let usable = size.width - scrollLeft - scrollRight
+            let colW = min(268, max(206, floor((usable - 30) / 3.62)))
+            for c in columnWidthConstraints { c.constant = colW }
+        }
     }
 
     // MARK: - Top Bar
@@ -252,11 +300,13 @@ final class ModsSheetController: UIViewController, UITextFieldDelegate {
         box.layer.borderWidth = 1
         box.layer.borderColor = UIColor(white: 1, alpha: 0.08).cgColor
         box.translatesAutoresizingMaskIntoConstraints = false
-        box.widthAnchor.constraint(equalToConstant: columnWidth).isActive = true
+        let wConstraint = box.widthAnchor.constraint(equalToConstant: 224)
+        wConstraint.isActive = true
+        columnWidthConstraints.append(wConstraint)
 
         let header = UILabel()
         header.text = title
-        header.font = .systemFont(ofSize: 14, weight: .bold)
+        header.font = .systemFont(ofSize: 13.5, weight: .bold)
         header.textColor = accent
         header.textAlignment = .center
         header.translatesAutoresizingMaskIntoConstraints = false
@@ -268,6 +318,7 @@ final class ModsSheetController: UIViewController, UITextFieldDelegate {
         box.addSubview(divider)
 
         let vScroll = UIScrollView()
+        vScroll.contentInsetAdjustmentBehavior = .never
         vScroll.showsVerticalScrollIndicator = true
         vScroll.showsHorizontalScrollIndicator = false
         vScroll.alwaysBounceVertical = true
@@ -277,24 +328,24 @@ final class ModsSheetController: UIViewController, UITextFieldDelegate {
 
         let stack = UIStackView()
         stack.axis = .vertical
-        stack.spacing = 8
+        stack.spacing = 7
         stack.translatesAutoresizingMaskIntoConstraints = false
         vScroll.addSubview(stack)
 
         NSLayoutConstraint.activate([
-            header.topAnchor.constraint(equalTo: box.topAnchor, constant: 10),
-            header.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 10),
-            header.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -10),
+            header.topAnchor.constraint(equalTo: box.topAnchor, constant: 8),
+            header.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 8),
+            header.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -8),
 
-            divider.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 8),
-            divider.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 12),
-            divider.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -12),
+            divider.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 6),
+            divider.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 10),
+            divider.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -10),
             divider.heightAnchor.constraint(equalToConstant: 1),
 
-            vScroll.topAnchor.constraint(equalTo: divider.bottomAnchor, constant: 8),
-            vScroll.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -8),
-            vScroll.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 8),
-            vScroll.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -8),
+            vScroll.topAnchor.constraint(equalTo: divider.bottomAnchor, constant: 7),
+            vScroll.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -7),
+            vScroll.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 7),
+            vScroll.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -7),
 
             stack.topAnchor.constraint(equalTo: vScroll.contentLayoutGuide.topAnchor),
             stack.bottomAnchor.constraint(equalTo: vScroll.contentLayoutGuide.bottomAnchor),
@@ -498,13 +549,17 @@ final class ModsSheetController: UIViewController, UITextFieldDelegate {
         bar.addSubview(rightStack)
 
         let safe = view.safeAreaLayoutGuide
+        let statsLead = statsRow.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 24)
+        let rightTrail = rightStack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -24)
+        bottomStatsLeadingConstraint = statsLead
+        bottomRightTrailingConstraint = rightTrail
         NSLayoutConstraint.activate([
-            bar.topAnchor.constraint(equalTo: safe.bottomAnchor, constant: -44),
-            statsRow.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: 16),
-            statsRow.centerYAnchor.constraint(equalTo: bar.topAnchor, constant: 22),
+            bar.topAnchor.constraint(equalTo: safe.bottomAnchor, constant: -40),
+            statsLead,
+            statsRow.centerYAnchor.constraint(equalTo: bar.topAnchor, constant: 20),
 
-            rightStack.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -16),
-            rightStack.centerYAnchor.constraint(equalTo: bar.topAnchor, constant: 22),
+            rightTrail,
+            rightStack.centerYAnchor.constraint(equalTo: bar.topAnchor, constant: 20),
             rightStack.leadingAnchor.constraint(greaterThanOrEqualTo: statsRow.trailingAnchor, constant: 10)
         ])
 
@@ -741,7 +796,7 @@ private final class ModCardView: UIView {
         layer.cornerRadius = 10
         layer.borderWidth = 1.5
         clipsToBounds = true
-        heightAnchor.constraint(greaterThanOrEqualToConstant: 66).isActive = true
+        heightAnchor.constraint(greaterThanOrEqualToConstant: 56).isActive = true
 
         let tapBtn = UIButton(type: .custom)
         tapBtn.translatesAutoresizingMaskIntoConstraints = false
@@ -838,24 +893,24 @@ private final class ModCardView: UIView {
             tapBtn.leadingAnchor.constraint(equalTo: leadingAnchor),
             tapBtn.trailingAnchor.constraint(equalTo: contentTrailing),
 
-            iconContainer.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            iconContainer.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 7),
             iconContainer.centerYAnchor.constraint(equalTo: centerYAnchor),
-            iconContainer.widthAnchor.constraint(equalToConstant: 42),
-            iconContainer.heightAnchor.constraint(equalToConstant: 42),
+            iconContainer.widthAnchor.constraint(equalToConstant: 38),
+            iconContainer.heightAnchor.constraint(equalToConstant: 38),
 
             gearButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
             gearButton.centerYAnchor.constraint(equalTo: centerYAnchor),
-            gearButton.widthAnchor.constraint(equalToConstant: 26),
-            gearButton.heightAnchor.constraint(equalToConstant: 26),
+            gearButton.widthAnchor.constraint(equalToConstant: 24),
+            gearButton.heightAnchor.constraint(equalToConstant: 24),
 
-            titleRow.topAnchor.constraint(equalTo: topAnchor, constant: 8),
-            titleRow.leadingAnchor.constraint(equalTo: iconContainer.trailingAnchor, constant: 9),
+            titleRow.topAnchor.constraint(equalTo: topAnchor, constant: 6),
+            titleRow.leadingAnchor.constraint(equalTo: iconContainer.trailingAnchor, constant: 8),
             titleRow.trailingAnchor.constraint(equalTo: contentTrailing, constant: trailingConst),
 
-            descLabel.topAnchor.constraint(equalTo: titleRow.bottomAnchor, constant: 2),
+            descLabel.topAnchor.constraint(equalTo: titleRow.bottomAnchor, constant: 1.5),
             descLabel.leadingAnchor.constraint(equalTo: titleRow.leadingAnchor),
             descLabel.trailingAnchor.constraint(equalTo: contentTrailing, constant: trailingConst),
-            descLabel.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -7)
+            descLabel.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -6)
         ])
     }
 
