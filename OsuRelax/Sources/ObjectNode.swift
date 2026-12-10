@@ -232,10 +232,6 @@ final class ObjectNode: SKNode {
 
         let digits = Self.makeComboDigits(object.comboNumber, digits: res.digits)
         digits.zPosition = 0.2
-        if res.comboAnim {
-            digits.setScale(1.3)
-            digits.run(.scale(to: 1, duration: min(0.3, preempt / 3)))
-        }
         head.addChild(digits)
         head.position = convert(object.position)
         head.setScale(scale)
