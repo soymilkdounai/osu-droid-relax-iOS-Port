@@ -128,9 +128,9 @@ final class SliderPrebaker {
                 trackSize: trackSize,
                 borderColor: borderColor,
                 trackColor: trackColor,
-                targetScale: min(1.5, renderScale),
-                maxPixelSide: 896,
-                flatness: 1.0
+                targetScale: renderScale,
+                maxPixelSide: 1024,
+                flatness: 0.25
             )
 
             self.lock.lock()
@@ -224,7 +224,11 @@ final class ObjectNode: SKNode {
     private var isFinished = false
 
     private static let rgbColorSpace = CGColorSpaceCreateDeviceRGB()
-    private static let snakeQueue = DispatchQueue(label: "osurelax.slider.snake", qos: .userInteractive)
+    private static let snakeQueues: [DispatchQueue] = (0..<3).map {
+        DispatchQueue(label: "osurelax.slider.snake.\($0)", qos: .userInteractive)
+    }
+    private static var nextSnakeQueueIndex = 0
+    private let renderQueue: DispatchQueue
     private var ball: SKSpriteNode?
     private var follow: SKSpriteNode?
     private var tickNodes: [Int: SKSpriteNode] = [:]
@@ -281,6 +285,9 @@ final class ObjectNode: SKNode {
         self.followAnim = res.followAnim
         self.sliderRenderScale = res.sliderRenderScale
         self.fadeInDuration = hiddenMod ? preempt * 0.4 : min(400, preempt * 0.66)
+        let qIdx = Self.nextSnakeQueueIndex % Self.snakeQueues.count
+        Self.nextSnakeQueueIndex &+= 1
+        self.renderQueue = Self.snakeQueues[qIdx]
         self.approach = SKSpriteNode(texture: res.approachCircle.0, size: res.approachCircle.1)
         let hideApproach = hiddenMod && !(firstObject && res.firstApproach)
         self.approachActive = !hideApproach
@@ -490,29 +497,22 @@ final class ObjectNode: SKNode {
 
     // MARK: slider vector rendering
 
-    /// Deduplicates micro-segments and runs iterative Ramer-Douglas-Peucker simplification so dense Bézier
-    /// or Aspire sawtooth sliders use far fewer CoreGraphics stroke vertices without altering their silhouette.
+    /// Removes sub-pixel duplicate points while preserving full curve smoothness.
+    /// Only applies lossless sub-pixel RDP (0.2pt) on extreme high-vertex sliders (>160 pts) so smooth arcs never facet.
     static func simplifyPolyline(_ raw: [CGPoint], borderSize: CGFloat) -> [CGPoint] {
         guard let first = raw.first else { return [] }
         var dedup: [CGPoint] = [first]
         dedup.reserveCapacity(raw.count)
         for p in raw.dropFirst() {
-            if let last = dedup.last, hypot(p.x - last.x, p.y - last.y) >= 1.0 {
+            if let last = dedup.last, hypot(p.x - last.x, p.y - last.y) >= 0.5 {
                 dedup.append(p)
             }
         }
-        if let end = raw.last, let last = dedup.last, hypot(end.x - last.x, end.y - last.y) > 0.05 {
+        if let end = raw.last, let last = dedup.last, hypot(end.x - last.x, end.y - last.y) > 0.01 {
             dedup.append(end)
         }
-        guard dedup.count > 4 else { return dedup }
-
-        let eps1 = max(1.2, borderSize * 0.012)
-        var simplified = rdpSimplify(dedup, epsilon: eps1)
-        if simplified.count > 100 {
-            let eps2 = max(2.2, borderSize * 0.022)
-            simplified = rdpSimplify(simplified, epsilon: eps2)
-        }
-        return simplified
+        guard dedup.count > 160 else { return dedup }
+        return rdpSimplify(dedup, epsilon: 0.2)
     }
 
     private static func rdpSimplify(_ pts: [CGPoint], epsilon: CGFloat) -> [CGPoint] {
@@ -675,7 +675,7 @@ final class ObjectNode: SKNode {
         ctx.setShouldAntialias(true)
         ctx.setAllowsAntialiasing(true)
         ctx.setFlatness(flatness)
-        ctx.interpolationQuality = .none
+        ctx.interpolationQuality = .high
         ctx.scaleBy(x: CGFloat(pixelW) / rect.width, y: CGFloat(pixelH) / rect.height)
         ctx.translateBy(x: -rect.minX, y: -rect.minY)
 
@@ -733,9 +733,9 @@ final class ObjectNode: SKNode {
                trackSize: sliderTrackSize,
                borderColor: sliderBorderCGColor,
                trackColor: sliderTrackCGColor,
-               targetScale: min(1.5, sliderRenderScale),
-               maxPixelSide: 896,
-               flatness: 1.0
+               targetScale: sliderRenderScale,
+               maxPixelSide: 1024,
+               flatness: 0.25
            ) {
             let tex = SKTexture(cgImage: rendered.image)
             tex.filteringMode = .linear
@@ -760,9 +760,9 @@ final class ObjectNode: SKNode {
         let trackSize = sliderTrackSize
         let borderCG = sliderBorderCGColor
         let trackCG = sliderTrackCGColor
-        let targetScale = min(1.5, sliderRenderScale)
+        let targetScale = sliderRenderScale
 
-        Self.snakeQueue.async { [weak self] in
+        renderQueue.async { [weak self] in
             let rendered = Self.renderSliderImage(
                 points: pts,
                 borderSize: borderSize,
@@ -770,8 +770,8 @@ final class ObjectNode: SKNode {
                 borderColor: borderCG,
                 trackColor: trackCG,
                 targetScale: targetScale,
-                maxPixelSide: 896,
-                flatness: 1.0
+                maxPixelSide: 1024,
+                flatness: 0.25
             )
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
@@ -808,11 +808,11 @@ final class ObjectNode: SKNode {
         let borderCG = sliderBorderCGColor
         let trackCG = sliderTrackCGColor
         let complex = isComplexSlider
-        let targetScale = min(complex ? 0.75 : 1.0, sliderRenderScale)
-        let maxPixelSide: CGFloat = complex ? 256 : 384
-        let flatness: CGFloat = complex ? 2.0 : 1.35
+        let targetScale = min(complex ? 1.25 : 1.5, sliderRenderScale)
+        let maxPixelSide: CGFloat = complex ? 640 : 768
+        let flatness: CGFloat = 0.5
 
-        Self.snakeQueue.async { [weak self] in
+        renderQueue.async { [weak self] in
             let rendered = Self.renderSliderImage(
                 points: sliced,
                 borderSize: borderSize,
@@ -900,8 +900,8 @@ final class ObjectNode: SKNode {
                         applyFullSliderBody()
                     }
                 } else if newAlpha > 0.01 {
-                    let minDelta = isComplexSlider ? 0.025 : 0.015
-                    let minInterval = isComplexSlider ? 33.0 : 20.0
+                    let minDelta = isComplexSlider ? 0.014 : 0.01
+                    let minInterval = isComplexSlider ? 20.0 : 16.0
                     let firstDraw = drawnRange.0 < 0
                     let deltaChanged = abs(from - drawnRange.0) > minDelta || abs(to - drawnRange.1) > minDelta
                     if firstDraw || (deltaChanged && (now - lastSnakeUpdate >= minInterval)) {
