@@ -1466,7 +1466,8 @@ final class GameScene: SKScene {
                 }
             }
             if now >= object.time {
-                let elapsed = min(now - object.time, Double(spans) * spanDuration)
+                let totalDuration = Double(spans) * spanDuration
+                let elapsed = min(now - object.time, totalDuration)
                 let span = min(spans - 1, Int(elapsed / spanDuration))
                 var progress = elapsed / spanDuration - Double(span)
                 if span % 2 == 1 { progress = 1 - progress }
@@ -1483,8 +1484,11 @@ final class GameScene: SKScene {
                         health.sliderPoint(hit: true, value: e.value)
                         if e.kind == .tick {
                             Sounds.shared.play(sliderSound("slidertick", object), volume: 1)
-                        } else {
+                        } else if e.kind == .repeatPoint {
                             playHit(object, edge: e.edge)
+                        } else {
+                            // Keep 36ms lenient tail judgement while deferring completion & tail hitsound to object.endTime
+                            node.tailHit = true
                         }
                         vibrate(cachedVibrateSlider)
                     } else {
@@ -1495,11 +1499,18 @@ final class GameScene: SKScene {
                     node.eventHandled(node.nextEvent, hit: node.tracking)
                     node.nextEvent += 1
                 }
-                if node.headJudged, node.nextEvent == node.events.count {
+                if node.headJudged, node.nextEvent == node.events.count, now >= object.endTime {
+                    // Let the slider ball travel all the way to object.endTime so it lands flush on the slider tail like osu!stable.
+                    let endProgress: Double = (spans % 2 == 1) ? 1.0 : 0.0
+                    let endPos = node.convert(path.position(at: endProgress))
+                    node.placeBall(at: endPos)
+                    if node.tailHit {
+                        playHit(object, edge: spans)
+                    }
                     node.tracking = false
                     let ratio = Double(node.hits) / Double(max(1, node.total))
                     let result = ratio >= 1 ? 300 : ratio >= 0.5 ? 100 : ratio > 0 ? 50 : 0
-                    complete(node, result: result, at: position)
+                    complete(node, result: result, at: endPos)
                     return true
                 }
             }

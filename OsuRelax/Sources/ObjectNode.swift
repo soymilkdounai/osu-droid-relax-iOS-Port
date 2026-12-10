@@ -138,6 +138,7 @@ final class ObjectNode: SKNode {
     private var followVisible = false
 
     var headJudged = false
+    var tailHit = false
     private var headWasHit = false
     /// Result of a manual tap on the head, waiting to be processed.
     var pendingResult: Int?
@@ -309,7 +310,8 @@ final class ObjectNode: SKNode {
             events += spanEvents.sorted { $0.time < $1.time }
             let last = span == spans - 1
             let endTime = start + spanDuration
-            events.append(SliderEvent(time: last ? max(start, endTime - 36) : endTime,
+            // osu!stable legacy 36ms lenient tail judgement window (clamped to the second half of the last span)
+            events.append(SliderEvent(time: last ? max(start + spanDuration * 0.5, endTime - 36) : endTime,
                                       kind: last ? .end : .repeatPoint, value: 30, edge: span + 1,
                                       progress: span % 2 == 0 ? 1 : 0))
         }
