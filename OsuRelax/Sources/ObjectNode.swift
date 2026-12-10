@@ -245,7 +245,8 @@ final class SliderPrebaker {
                 trackColor: trackColor,
                 targetScale: renderScale,
                 maxPixelSide: maxPixelSide,
-                flatness: 0.45
+                flatness: 0.45,
+                highQuality: true
             )
 
             guard let rendered else {
@@ -460,8 +461,9 @@ final class ObjectNode: SKNode {
         if case let .slider(path, spans, spanDuration, tickInterval) = object.kind {
             self.path = path
             self.spans = spans
-            self.sliderBorderSize = 122 * scale
-            self.sliderTrackSize = 110 * scale
+            // osu!stable border ratio (116/101 -> ~12.9% border) flush with hitcircle ring; note size stays unchanged.
+            self.sliderBorderSize = 116 * scale
+            self.sliderTrackSize = 101 * scale
             self.sliderBorderCGColor = res.sliderBorder.withAlphaComponent(1.0).cgColor
             self.sliderTrackCGColor = (res.sliderTrackOverride ?? darkened(color, 0.35)).withAlphaComponent(0.68).cgColor
 
@@ -787,11 +789,52 @@ final class ObjectNode: SKNode {
         return CGPoint(x: a.x + (b.x - a.x) * ratio, y: a.y + (b.y - a.y) * ratio)
     }
 
+    private static func rgbaComponents(_ color: CGColor) -> (CGFloat, CGFloat, CGFloat, CGFloat) {
+        let converted = color.converted(to: rgbColorSpace, intent: .defaultIntent, options: nil) ?? color
+        guard let comps = converted.components else { return (0, 0, 0, color.alpha) }
+        if comps.count >= 4 { return (comps[0], comps[1], comps[2], comps[3]) }
+        if comps.count == 2 { return (comps[0], comps[0], comps[0], comps[1]) }
+        return (0, 0, 0, color.alpha)
+    }
+
+    private static func pointToSegmentDistance(_ p: CGPoint, _ a: CGPoint, _ b: CGPoint) -> CGFloat {
+        let dx = b.x - a.x, dy = b.y - a.y
+        let len2 = dx * dx + dy * dy
+        if len2 < 1e-6 { return hypot(p.x - a.x, p.y - a.y) }
+        let t = max(0, min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2))
+        return hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy))
+    }
+
+    /// Detects whether the slider's tail cap overlaps an earlier non-adjacent segment of the same slider.
+    private static func tailOverlapsEarlierSegment(_ points: [CGPoint], borderSize: CGFloat) -> Bool {
+        let n = points.count
+        guard n >= 3 else { return false }
+        var cum = [CGFloat](repeating: 0, count: n)
+        for i in 1..<n {
+            cum[i] = cum[i - 1] + hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y)
+        }
+        let total = cum[n - 1]
+        let minArcGap = borderSize * 1.05
+        guard total > minArcGap else { return false }
+        let tail = points[n - 1]
+        let threshold = borderSize * 1.02
+        for i in 0..<(n - 2) {
+            if total - cum[i + 1] < minArcGap { break }
+            if pointToSegmentDistance(tail, points[i], points[i + 1]) < threshold {
+                return true
+            }
+        }
+        return false
+    }
+
     /// Thread-safe CoreGraphics rasterizer returning a CGImage + world-space rect.
+    /// Uses osu!stable-style concentric 3D cylindrical depth shading (outer dark rim -> luminous center spine)
+    /// so overlapping slider arms carve a clear dark valley between distinct 3D tubes, plus a clean tail-cap
+    /// contour arc whenever a slider folds back over itself and swallows its own tail border.
     static func renderSliderImage(points: [CGPoint], borderSize: CGFloat, trackSize: CGFloat,
                                   borderColor: CGColor, trackColor: CGColor,
                                   targetScale: CGFloat, maxPixelSide: CGFloat,
-                                  flatness: CGFloat) -> (image: CGImage, rect: CGRect)? {
+                                  flatness: CGFloat, highQuality: Bool = true) -> (image: CGImage, rect: CGRect)? {
         guard let first = points.first else { return nil }
         var minX = first.x, maxX = first.x, minY = first.y, maxY = first.y
         for p in points.dropFirst() {
@@ -851,13 +894,68 @@ final class ObjectNode: SKNode {
         ctx.setLineWidth(borderSize)
         ctx.strokePath()
 
-        // 2. Semi-transparent slider track interior (.copy replaces border pixels inside the track
-        //    so underlying notes & sliders remain clearly visible through the slider body like osu!stable).
+        // 2. osu!stable 3D cylindrical tube interior: concentric .copy passes from widest (dark outer rim)
+        //    to narrowest (luminous center spine). Because each narrower stroke overwrites wider ones,
+        //    overlapping arms automatically preserve minimum-distance-to-centerline depth shading
+        //    (dark crease valley between arms, bright cylindrical ridge along each arm and tail).
+        let (tr, tg, tb, _) = rgbaComponents(trackColor)
+        let (br, bg, bb, _) = rgbaComponents(borderColor)
+
+        let r0 = tr * 0.48, g0 = tg * 0.48, b0 = tb * 0.48, a0: CGFloat = 0.78
+        let r1 = min(1.0, tr * 1.45 + 0.21 + br * 0.10)
+        let g1 = min(1.0, tg * 1.45 + 0.21 + bg * 0.10)
+        let b1 = min(1.0, tb * 1.45 + 0.21 + bb * 0.10)
+        let a1: CGFloat = 0.66
+
+        let fractions: [CGFloat] = highQuality
+            ? [1.00, 0.86, 0.72, 0.58, 0.44, 0.30, 0.16]
+            : [1.00, 0.72, 0.44, 0.16]
+
         ctx.setBlendMode(.copy)
-        ctx.addPath(cgPath)
-        ctx.setStrokeColor(trackColor)
-        ctx.setLineWidth(trackSize)
-        ctx.strokePath()
+        for frac in fractions {
+            let norm = max(0, min(1, (1.0 - frac) / 0.84))
+            let u = pow(norm, 1.35)
+            let cr = r0 + (r1 - r0) * u
+            let cg = g0 + (g1 - g0) * u
+            let cb = b0 + (b1 - b0) * u
+            let ca = a0 + (a1 - a0) * u
+            ctx.addPath(cgPath)
+            ctx.setStrokeColor(red: cr, green: cg, blue: cb, alpha: ca)
+            ctx.setLineWidth(trackSize * frac)
+            ctx.strokePath()
+        }
+
+        // 3. When a slider folds back tightly so its tail cap gets swallowed by an earlier arm,
+        //    draw a clean rounded tail-cap border arc (facing along the final segment, never cutting
+        //    across the slider neck) so the exact tail edge remains unmistakable even on transparent-end skins.
+        if points.count >= 3, tailOverlapsEarlierSegment(points, borderSize: borderSize) {
+            let tail = points[points.count - 1]
+            var prev = points[points.count - 2]
+            if hypot(tail.x - prev.x, tail.y - prev.y) < 0.5, points.count >= 4 {
+                prev = points[points.count - 3]
+            }
+            let heading = atan2(tail.y - prev.y, tail.x - prev.x)
+            let borderThickness = max(2, (borderSize - trackSize) * 0.5)
+            let capRadius = (borderSize + trackSize) * 0.25
+            let arcHalf: CGFloat = .pi * 0.57
+
+            ctx.setBlendMode(.normal)
+            ctx.setLineCap(.round)
+
+            // Subtle dark drop-shadow rim outside the tail cap for crisp separation from the overlapped arm
+            ctx.addArc(center: tail, radius: capRadius + borderThickness * 0.28,
+                       startAngle: heading - arcHalf, endAngle: heading + arcHalf, clockwise: false)
+            ctx.setStrokeColor(red: 0, green: 0, blue: 0, alpha: 0.48)
+            ctx.setLineWidth(borderThickness * 0.55)
+            ctx.strokePath()
+
+            // Crisp translucent tail-cap border arc matching the slider's border color
+            ctx.addArc(center: tail, radius: capRadius,
+                       startAngle: heading - arcHalf, endAngle: heading + arcHalf, clockwise: false)
+            ctx.setStrokeColor(red: br, green: bg, blue: bb, alpha: 0.78)
+            ctx.setLineWidth(borderThickness * 0.72)
+            ctx.strokePath()
+        }
 
         guard let cgImage = ctx.makeImage() else { return nil }
         return (cgImage, rect)
@@ -887,7 +985,8 @@ final class ObjectNode: SKNode {
                trackColor: sliderTrackCGColor,
                targetScale: sliderRenderScale,
                maxPixelSide: memProfile.sliderFullMaxPixelSide,
-               flatness: 0.45
+               flatness: 0.45,
+               highQuality: true
            ) {
             let tex = SKTexture(cgImage: rendered.image)
             tex.filteringMode = .linear
@@ -924,7 +1023,8 @@ final class ObjectNode: SKNode {
                 trackColor: trackCG,
                 targetScale: targetScale,
                 maxPixelSide: fullMaxPixel,
-                flatness: 0.45
+                flatness: 0.45,
+                highQuality: true
             )
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
@@ -974,7 +1074,8 @@ final class ObjectNode: SKNode {
                 trackColor: trackCG,
                 targetScale: targetScale,
                 maxPixelSide: maxPixelSide,
-                flatness: flatness
+                flatness: flatness,
+                highQuality: false
             )
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }

@@ -1041,8 +1041,8 @@ final class GameScene: SKScene {
         var scheduled = 0
         let palette = comboPalette
         let paletteCount = max(1, palette.count)
-        let borderSize = 122 * objectScale
-        let trackSize = 110 * objectScale
+        let borderSize = 116 * objectScale
+        let trackSize = 101 * objectScale
         let borderCG = res.sliderBorder.withAlphaComponent(1.0).cgColor
         let overrideTrackCG = res.sliderTrackOverride?.withAlphaComponent(0.68).cgColor
         let fullMaxPixel = memProfile.sliderFullMaxPixelSide
