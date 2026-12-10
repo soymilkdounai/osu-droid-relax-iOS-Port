@@ -441,8 +441,14 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
         let shownOD = akAttrs?.od ?? AkatsukiPP.effectiveOD(baseOD: Double(preview.od), rate: rate)
         infoLabels[0].text = "\(set.displayArtist()) - \(set.displayTitle()) [\(d.version)]"
         infoLabels[1].text = "\(L10n.t("谱师", "Beatmap by")): \(set.creator)"
-        infoLabels[2].text = String(format: "\(L10n.t("时长", "Length")): %02d:%02d  BPM: %.0f  \(L10n.t("物件数", "Objects")): %d  SS: %.0fpp",
-                                    length / 60, length % 60, d.bpm * rate, combo, ssPP)
+        let bpmStr: String
+        if let range = mods.bpmRange(baseBPM: d.bpm) {
+            bpmStr = String(format: "%.0f-%.0f", range.min, range.max)
+        } else {
+            bpmStr = String(format: "%.0f", d.bpm * rate)
+        }
+        infoLabels[2].text = String(format: "\(L10n.t("时长", "Length")): %02d:%02d  BPM: %@  \(L10n.t("物件数", "Objects")): %d  SS: %.0fpp",
+                                    length / 60, length % 60, bpmStr, combo, ssPP)
         infoLabels[3].text = "\(L10n.t("圆圈", "Circles")): \(d.circles)  \(L10n.t("滑条", "Sliders")): \(d.sliders)  \(L10n.t("转盘", "Spinners")): \(d.spinners)"
         infoLabels[4].text = String(format: "AR: %.1f  OD: %.1f  CS: %.1f  HP: %.1f  \(L10n.t("星级", "Stars")): %@%.2f",
                                     shownAR, shownOD, preview.cs, preview.hp, akAttrs == nil && d.estimated ? "~" : "", shownStars)
@@ -627,7 +633,7 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
     }
 
     private func updateModsLabel() {
-        modsLabel.text = Mods.saved.list.map(\.acronym).joined(separator: " ")
+        modsLabel.text = Mods.saved.summaryText
     }
 
     // MARK: thumbnail cache & list drawing
@@ -1245,6 +1251,13 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
 
     private func showMods() {
         let picker = ModsSheetController()
+        if let set = selectedSet, let d = selectedDiff {
+            picker.previewContext = ModPreviewContext(
+                mapKey: "\(set.folder)/\(d.file)",
+                cs: d.cs, ar: d.ar, od: d.od, hp: d.hp,
+                bpm: d.bpm, baseStars: d.shown
+            )
+        }
         picker.onChange = { [weak self] in self?.updateModsLabel(); self?.updateInfo() }
         host?.present(picker, animated: true)
     }

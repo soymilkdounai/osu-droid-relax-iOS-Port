@@ -70,7 +70,18 @@ enum AkatsukiPP {
         if mods.has(.hardRock) { bits |= 2 }
         if mods.has(.doubleTime) || mods.has(.nightCore) { bits |= 4 }
         if mods.has(.halfTime) { bits |= 8 }
-        return "\(bits)"
+        if mods.has(.smallCircle) { bits |= 16 }
+        if mods.has(.reallyEasy) { bits |= 32 }
+        if mods.has(.precise) { bits |= 64 }
+        var extra = ""
+        if mods.has(.customSpeed) || mods.isTimeRampActive {
+            extra += String(format: "|r%.3f", mods.rate)
+        }
+        if mods.has(.difficultyAdjust) {
+            let s = mods.settings
+            extra += "|da:\(s.daCS.map { String(format: "%.1f", $0) } ?? "-"),\(s.daAR.map { String(format: "%.1f", $0) } ?? "-"),\(s.daOD.map { String(format: "%.1f", $0) } ?? "-"),\(s.daHP.map { String(format: "%.1f", $0) } ?? "-")"
+        }
+        return "\(bits)\(extra)"
     }
 
     /// Computes and caches Akatsuki osu_2019 difficulty attributes from a parsed Beatmap.
@@ -535,6 +546,8 @@ enum AkatsukiPP {
         var scaledStars = max(0.0, stars) * pow(max(0.5, mods.rate), 0.42)
         if mods.has(.hardRock) { scaledStars *= 1.06 }
         if mods.has(.easy) { scaledStars *= 0.85 }
+        if mods.has(.reallyEasy) { scaledStars *= 0.78 }
+        if mods.has(.smallCircle) { scaledStars *= 1.15 }
         let aim = scaledStars * 0.54
         let speed = scaledStars * 0.373
         let baseAR = min(10.0, max(5.0, 7.5 + (scaledStars - 3.0) * 0.5))

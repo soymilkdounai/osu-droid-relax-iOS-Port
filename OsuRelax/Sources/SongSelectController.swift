@@ -323,7 +323,7 @@ final class SongSelectController: UIViewController, UITableViewDataSource, UITab
     }
 
     private func updateModsLabel() {
-        let list = Mods.saved.list.map(\.acronym).joined(separator: " ")
+        let list = Mods.saved.summaryText
         modsButton.setTitle(list.isEmpty ? "No mods" : list, for: .normal)
     }
 
@@ -392,9 +392,15 @@ final class SongSelectController: UIViewController, UITableViewDataSource, UITab
     }
 
     private func showMods() {
-        let picker = ModPickerController()
+        let picker = ModsSheetController()
+        if let set = selectedSet, let d = selectedDiff {
+            picker.previewContext = ModPreviewContext(
+                mapKey: "\(set.folder)/\(d.file)",
+                cs: d.cs, ar: d.ar, od: d.od, hp: d.hp,
+                bpm: d.bpm, baseStars: d.shown
+            )
+        }
         picker.onChange = { [weak self] in self?.updateModsLabel(); self?.updateInfo() }
-        picker.modalPresentationStyle = .formSheet
         present(picker, animated: true)
     }
 

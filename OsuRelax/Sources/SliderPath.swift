@@ -131,4 +131,11 @@ struct SliderPath {
         }
         return out
     }
+
+    /// Returns a transformed copy of this slider path (used by ModRandom for repositioning and horizontal flipping).
+    func transformed(_ transform: (CGPoint) -> CGPoint) -> SliderPath {
+        var copy = self
+        copy.points = points.map(transform)
+        return copy
+    }
 }

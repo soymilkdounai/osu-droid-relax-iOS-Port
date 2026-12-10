@@ -103,7 +103,7 @@ enum Assets {
         if let url = customFile(name), let image = UIImage(contentsOfFile: url.path), let cg = image.cgImage {
             texture = SKTexture(cgImage: normalized(cg))
             let px = CGSize(width: cg.width, height: cg.height)
-            let factor: CGFloat = url.lastPathComponent.contains("@2x") ? 2 : 1
+            let factor: CGFloat = url.lastPathComponent.lowercased().contains("@2x") ? 2 : 1
             let native = CGSize(width: px.width / factor, height: px.height / factor)
             resolvedNative = native
             if Settings.shared.string("skinScaling") == "resolution" {

@@ -62,7 +62,7 @@ final class ResultsScene: SKScene {
         playerMeta.position = CGPoint(x: leftMargin, y: size.height - 56 * k)
         addChild(playerMeta)
 
-        let modsText = data.mods.list.isEmpty ? "No Mod" : data.mods.list.map(\.acronym).joined(separator: " ")
+        let modsText = data.mods.list.isEmpty ? "No Mod" : data.mods.summaryText
         let sub = SKLabelNode(fontNamed: "HelveticaNeue")
         if data.failed {
             sub.text = "Failed"
@@ -244,13 +244,31 @@ final class ResultsScene: SKScene {
             best.run(.sequence([.wait(forDuration: 1.25), .fadeIn(withDuration: 0.3)]))
         }
 
-        // Mods row cleanly seated between bottom buttons and PP card
+        // Mods row cleanly seated between bottom buttons and PP card (with crisp acronym badges for new mods)
         for (i, mod) in data.mods.list.enumerated() {
-            let icon = Assets.sprite(mod.icon)
-            icon.setScale(0.55 * k)
-            icon.position = CGPoint(x: size.width - 48 - CGFloat(i) * 44 * k, y: 100 * k)
-            icon.zPosition = 3
-            addChild(icon)
+            let pos = CGPoint(x: size.width - 48 - CGFloat(i) * 44 * k, y: 100 * k)
+            if Assets.exists(mod.icon) {
+                let icon = Assets.sprite(mod.icon)
+                icon.setScale(0.55 * k)
+                icon.position = pos
+                icon.zPosition = 3
+                addChild(icon)
+            } else {
+                let accent = mod.category.accentColor
+                let badge = SKShapeNode(rectOf: CGSize(width: 36 * k, height: 30 * k), cornerRadius: 7 * k)
+                badge.fillColor = accent.withAlphaComponent(0.28)
+                badge.strokeColor = accent.withAlphaComponent(0.88)
+                badge.lineWidth = 1.4
+                badge.position = pos
+                badge.zPosition = 3
+                let lbl = SKLabelNode(fontNamed: "HelveticaNeue-Heavy")
+                lbl.text = mod.acronym
+                lbl.fontSize = 14 * k
+                lbl.fontColor = .white
+                lbl.verticalAlignmentMode = .center
+                badge.addChild(lbl)
+                addChild(badge)
+            }
         }
 
         // Buttons: back, retry, and replay (when replay file exists)
