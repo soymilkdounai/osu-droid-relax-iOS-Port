@@ -1,5 +1,6 @@
 import UIKit
 import SpriteKit
+import Metal
 
 private func darkened(_ c: UIColor, _ f: CGFloat) -> UIColor {
     var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
@@ -313,6 +314,7 @@ final class SliderPrebaker {
         cache.removeAll()
         cachedBytes = 0
         lock.unlock()
+        MetalSliderRenderer.shared?.releaseScratchBuffers()
     }
 
     func cancelAll() {
@@ -322,6 +324,357 @@ final class SliderPrebaker {
         inFlight.removeAll()
         cachedBytes = 0
         lock.unlock()
+    }
+}
+
+private struct MetalSliderVertex {
+    var px: Float
+    var py: Float
+    var u: Float
+    var v: Float
+}
+
+private struct MetalSliderUniforms {
+    var rect: SIMD4<Float>
+    var borderColor: SIMD4<Float>
+    var trackOuter: SIMD4<Float>
+    var trackInner: SIMD4<Float>
+    var params: SIMD4<Float>
+}
+
+/// Hardware Metal GPU depth-buffer slider renderer matching osu!stable / osu!lazer's exact SDF technique.
+/// Renders mathematically circular caps/joints and continuous 3D cylindrical shading with zero onion-ring
+/// banding, zero broken edges, and minimal CPU/GPU cost at 120Hz.
+private final class MetalSliderRenderer {
+    static let shared: MetalSliderRenderer? = MetalSliderRenderer()
+
+    private struct ScratchTarget {
+        var color: MTLTexture
+        var depth: MTLTexture
+        var width: Int
+        var height: Int
+    }
+
+    private let device: MTLDevice
+    private let commandQueue: MTLCommandQueue
+    private let pipelineState: MTLRenderPipelineState
+    private let depthState: MTLDepthStencilState
+    private let colorSpace = CGColorSpaceCreateDeviceRGB()
+    private let lock = NSLock()
+
+    private var smallTarget: ScratchTarget?
+    private var largeTarget: ScratchTarget?
+    private var vertexBuffer: MTLBuffer?
+    private var vertexScratch: [MetalSliderVertex] = []
+
+    // Circumscribed 16-gon cone rim (fragment shader evaluates exact length(uv), so circles are mathematically exact).
+    private static let coneSides = 16
+    private static let coneInvCos: Float = Float(1.0 / cos(Double.pi / Double(coneSides)))
+    private static let coneRim: [(Float, Float)] = (0..<coneSides).map { k in
+        let angle = (2.0 * Double.pi * Double(k)) / Double(coneSides)
+        return (Float(cos(angle)) * coneInvCos, Float(sin(angle)) * coneInvCos)
+    }
+
+    private static let shaderSource = """
+    #include <metal_stdlib>
+    using namespace metal;
+
+    struct SliderVertex {
+        float2 pos;
+        float2 uv;
+    };
+
+    struct SliderUniforms {
+        float4 rect;
+        float4 borderColor;
+        float4 trackOuter;
+        float4 trackInner;
+        float4 params;
+    };
+
+    struct VertexOut {
+        float4 position [[position]];
+        float2 uv;
+    };
+
+    struct FragOut {
+        float4 color [[color(0)]];
+        float depth [[depth(any)]];
+    };
+
+    vertex VertexOut slider_vertex(
+        const device SliderVertex* vertices [[buffer(0)]],
+        constant SliderUniforms& u [[buffer(1)]],
+        uint vid [[vertex_id]]
+    ) {
+        SliderVertex v = vertices[vid];
+        float nx = (v.pos.x - u.rect.x) * u.rect.z * 2.0 - 1.0;
+        float ny = (v.pos.y - u.rect.y) * u.rect.w * 2.0 - 1.0;
+        VertexOut out;
+        out.position = float4(nx, ny, 0.5, 1.0);
+        out.uv = v.uv;
+        return out;
+    }
+
+    fragment FragOut slider_fragment(
+        VertexOut in [[stage_in]],
+        constant SliderUniforms& u [[buffer(1)]]
+    ) {
+        float d = length(in.uv);
+        float trackNorm = u.params.x;
+        float outerNorm = u.params.y;
+        float aaNorm = u.params.z;
+
+        float outerAlpha = 1.0 - smoothstep(outerNorm - aaNorm, outerNorm + aaNorm, d);
+        if (outerAlpha <= 0.002) {
+            discard_fragment();
+        }
+
+        float t = clamp(d / max(0.0001, trackNorm), 0.0, 1.0);
+        float grad = pow(1.0 - t, 1.15);
+
+        float3 trackRGB = mix(u.trackOuter.rgb, u.trackInner.rgb, grad);
+        float trackA = mix(u.trackOuter.a, u.trackInner.a, grad);
+        float4 trackPM = float4(trackRGB * trackA, trackA);
+
+        float borderA = u.borderColor.a;
+        float4 borderPM = float4(u.borderColor.rgb * borderA, borderA);
+
+        float borderMix = smoothstep(trackNorm - aaNorm, trackNorm + aaNorm, d);
+        float4 outPM = mix(trackPM, borderPM, borderMix) * outerAlpha;
+
+        FragOut out;
+        out.color = outPM;
+        out.depth = clamp(d, 0.0, 1.0);
+        return out;
+    }
+    """
+
+    private init?() {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let queue = device.makeCommandQueue() else { return nil }
+        self.device = device
+        self.commandQueue = queue
+
+        let library: MTLLibrary
+        do {
+            library = try device.makeLibrary(source: Self.shaderSource, options: nil)
+        } catch {
+            return nil
+        }
+
+        guard let vFn = library.makeFunction(name: "slider_vertex"),
+              let fFn = library.makeFunction(name: "slider_fragment") else { return nil }
+
+        let desc = MTLRenderPipelineDescriptor()
+        desc.vertexFunction = vFn
+        desc.fragmentFunction = fFn
+        desc.colorAttachments[0].pixelFormat = .rgba8Unorm
+        desc.colorAttachments[0].isBlendingEnabled = false
+        desc.depthAttachmentPixelFormat = .depth32Float
+
+        let depthDesc = MTLDepthStencilDescriptor()
+        depthDesc.depthCompareFunction = .less
+        depthDesc.isDepthWriteEnabled = true
+
+        guard let pipeline = try? device.makeRenderPipelineState(descriptor: desc),
+              let depthState = device.makeDepthStencilState(descriptor: depthDesc) else { return nil }
+        self.pipelineState = pipeline
+        self.depthState = depthState
+    }
+
+    func releaseScratchBuffers() {
+        lock.lock()
+        smallTarget = nil
+        largeTarget = nil
+        vertexBuffer = nil
+        vertexScratch.removeAll(keepingCapacity: false)
+        lock.unlock()
+    }
+
+    private func ensureTarget(width: Int, height: Int) -> ScratchTarget? {
+        let useSmall = width <= 512 && height <= 512
+        let existing = useSmall ? smallTarget : largeTarget
+        if let t = existing, t.width >= width, t.height >= height {
+            return t
+        }
+        let allocW = useSmall ? 512 : max(existing?.width ?? 0, ((width + 63) / 64) * 64)
+        let allocH = useSmall ? 512 : max(existing?.height ?? 0, ((height + 63) / 64) * 64)
+
+        let cDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba8Unorm, width: allocW, height: allocH, mipmapped: false
+        )
+        cDesc.usage = [.renderTarget]
+        cDesc.storageMode = .shared
+
+        let dDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .depth32Float, width: allocW, height: allocH, mipmapped: false
+        )
+        dDesc.usage = [.renderTarget]
+        dDesc.storageMode = .private
+
+        guard let cTex = device.makeTexture(descriptor: cDesc),
+              let dTex = device.makeTexture(descriptor: dDesc) else { return nil }
+        let target = ScratchTarget(color: cTex, depth: dTex, width: allocW, height: allocH)
+        if useSmall { smallTarget = target } else { largeTarget = target }
+        return target
+    }
+
+    func render(points: [CGPoint], rect: CGRect, pixelW: Int, pixelH: Int, renderScale: CGFloat,
+                borderSize: CGFloat, trackSize: CGFloat,
+                borderRGBA: (CGFloat, CGFloat, CGFloat, CGFloat),
+                trackOuterRGBA: (CGFloat, CGFloat, CGFloat, CGFloat),
+                trackInnerRGBA: (CGFloat, CGFloat, CGFloat, CGFloat)) -> CGImage? {
+        guard !points.isEmpty, pixelW > 0, pixelH > 0, rect.width > 0, rect.height > 0 else { return nil }
+
+        let outerRadius = borderSize * 0.5
+        let trackRadius = trackSize * 0.5
+        let aaWorld = 1.5 / max(0.5, renderScale)
+        let meshRadius = outerRadius + aaWorld
+        let meshRF = Float(meshRadius)
+
+        lock.lock()
+        defer { lock.unlock() }
+
+        // Build triangle mesh into reusable scratch buffer (0 heap allocations after warmup).
+        vertexScratch.removeAll(keepingCapacity: true)
+        let estimatedVerts = points.count * Self.coneSides * 3 + max(0, points.count - 1) * 12
+        if vertexScratch.capacity < estimatedVerts {
+            vertexScratch.reserveCapacity(estimatedVerts)
+        }
+
+        let rim = Self.coneRim
+        let sides = Self.coneSides
+
+        func appendCone(at p: CGPoint) {
+            let cx = Float(p.x), cy = Float(p.y)
+            let center = MetalSliderVertex(px: cx, py: cy, u: 0, v: 0)
+            for k in 0..<sides {
+                let r0 = rim[k]
+                let r1 = rim[(k + 1) % sides]
+                vertexScratch.append(center)
+                vertexScratch.append(MetalSliderVertex(px: cx + meshRF * r0.0, py: cy + meshRF * r0.1, u: r0.0, v: r0.1))
+                vertexScratch.append(MetalSliderVertex(px: cx + meshRF * r1.0, py: cy + meshRF * r1.1, u: r1.0, v: r1.1))
+            }
+        }
+
+        appendCone(at: points[0])
+        var prev = points[0]
+        if points.count > 1 {
+            for i in 1..<points.count {
+                let curr = points[i]
+                let dx = curr.x - prev.x
+                let dy = curr.y - prev.y
+                let len = hypot(dx, dy)
+                guard len >= 1e-3 else { continue }
+
+                let nx = Float(-dy / len) * meshRF
+                let ny = Float(dx / len) * meshRF
+                let ax = Float(prev.x), ay = Float(prev.y)
+                let bx = Float(curr.x), by = Float(curr.y)
+
+                let vA  = MetalSliderVertex(px: ax,      py: ay,      u: 0, v: 0)
+                let vB  = MetalSliderVertex(px: bx,      py: by,      u: 0, v: 0)
+                let vAL = MetalSliderVertex(px: ax + nx, py: ay + ny, u: 1, v: 0)
+                let vBL = MetalSliderVertex(px: bx + nx, py: by + ny, u: 1, v: 0)
+                let vAR = MetalSliderVertex(px: ax - nx, py: ay - ny, u: 1, v: 0)
+                let vBR = MetalSliderVertex(px: bx - nx, py: by - ny, u: 1, v: 0)
+
+                // Left & right sloped quads
+                vertexScratch.append(vA); vertexScratch.append(vB);  vertexScratch.append(vAL)
+                vertexScratch.append(vB); vertexScratch.append(vBL); vertexScratch.append(vAL)
+                vertexScratch.append(vA); vertexScratch.append(vAR); vertexScratch.append(vB)
+                vertexScratch.append(vB); vertexScratch.append(vAR); vertexScratch.append(vBR)
+
+                appendCone(at: curr)
+                prev = curr
+            }
+        }
+
+        let vertCount = vertexScratch.count
+        guard vertCount >= 3 else { return nil }
+        let byteLen = vertCount * MemoryLayout<MetalSliderVertex>.stride
+
+        if vertexBuffer == nil || (vertexBuffer?.length ?? 0) < byteLen {
+            let allocBytes = max(byteLen, (vertexBuffer?.length ?? 0) * 2, 65536)
+            vertexBuffer = device.makeBuffer(length: allocBytes, options: .storageModeShared)
+        }
+        guard let vbuf = vertexBuffer, let target = ensureTarget(width: pixelW, height: pixelH) else {
+            return nil
+        }
+
+        vertexScratch.withUnsafeBytes { raw in
+            if let src = raw.baseAddress {
+                memcpy(vbuf.contents(), src, byteLen)
+            }
+        }
+
+        var uniforms = MetalSliderUniforms(
+            rect: SIMD4<Float>(Float(rect.minX), Float(rect.minY), Float(1.0 / rect.width), Float(1.0 / rect.height)),
+            borderColor: SIMD4<Float>(Float(borderRGBA.0), Float(borderRGBA.1), Float(borderRGBA.2), Float(borderRGBA.3)),
+            trackOuter: SIMD4<Float>(Float(trackOuterRGBA.0), Float(trackOuterRGBA.1), Float(trackOuterRGBA.2), Float(trackOuterRGBA.3)),
+            trackInner: SIMD4<Float>(Float(trackInnerRGBA.0), Float(trackInnerRGBA.1), Float(trackInnerRGBA.2), Float(trackInnerRGBA.3)),
+            params: SIMD4<Float>(
+                Float(trackRadius / meshRadius),
+                Float(outerRadius / meshRadius),
+                Float(0.75 / max(1.0, meshRadius * renderScale)),
+                0
+            )
+        )
+
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = target.color
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        pass.colorAttachments[0].storeAction = .store
+        pass.depthAttachment.texture = target.depth
+        pass.depthAttachment.loadAction = .clear
+        pass.depthAttachment.clearDepth = 1.0
+        pass.depthAttachment.storeAction = .dontCare
+
+        guard let cmd = commandQueue.makeCommandBuffer(),
+              let enc = cmd.makeRenderCommandEncoder(descriptor: pass) else { return nil }
+        enc.setViewport(MTLViewport(originX: 0, originY: 0, width: Double(pixelW), height: Double(pixelH), znear: 0, zfar: 1))
+        enc.setScissorRect(MTLScissorRect(x: 0, y: 0, width: pixelW, height: pixelH))
+        enc.setRenderPipelineState(pipelineState)
+        enc.setDepthStencilState(depthState)
+        enc.setCullMode(.none)
+        enc.setVertexBuffer(vbuf, offset: 0, index: 0)
+        enc.setVertexBytes(&uniforms, length: MemoryLayout<MetalSliderUniforms>.stride, index: 1)
+        enc.setFragmentBytes(&uniforms, length: MemoryLayout<MetalSliderUniforms>.stride, index: 1)
+        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: vertCount)
+        enc.endEncoding()
+        cmd.commit()
+        cmd.waitUntilCompleted()
+
+        guard cmd.status == .completed else { return nil }
+
+        let bytesPerRow = pixelW * 4
+        var data = Data(count: bytesPerRow * pixelH)
+        data.withUnsafeMutableBytes { ptr in
+            if let dst = ptr.baseAddress {
+                target.color.getBytes(
+                    dst,
+                    bytesPerRow: bytesPerRow,
+                    from: MTLRegionMake2D(0, 0, pixelW, pixelH),
+                    mipmapLevel: 0
+                )
+            }
+        }
+        guard let provider = CGDataProvider(data: data as CFData) else { return nil }
+        return CGImage(
+            width: pixelW,
+            height: pixelH,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: bytesPerRow,
+            space: colorSpace,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        )
     }
 }
 
@@ -797,40 +1150,9 @@ final class ObjectNode: SKNode {
         return (0, 0, 0, color.alpha)
     }
 
-    private static func pointToSegmentDistance(_ p: CGPoint, _ a: CGPoint, _ b: CGPoint) -> CGFloat {
-        let dx = b.x - a.x, dy = b.y - a.y
-        let len2 = dx * dx + dy * dy
-        if len2 < 1e-6 { return hypot(p.x - a.x, p.y - a.y) }
-        let t = max(0, min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2))
-        return hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy))
-    }
-
-    /// Detects whether the slider's tail cap overlaps an earlier non-adjacent segment of the same slider.
-    private static func tailOverlapsEarlierSegment(_ points: [CGPoint], borderSize: CGFloat) -> Bool {
-        let n = points.count
-        guard n >= 3 else { return false }
-        var cum = [CGFloat](repeating: 0, count: n)
-        for i in 1..<n {
-            cum[i] = cum[i - 1] + hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y)
-        }
-        let total = cum[n - 1]
-        let minArcGap = borderSize * 1.05
-        guard total > minArcGap else { return false }
-        let tail = points[n - 1]
-        let threshold = borderSize * 1.02
-        for i in 0..<(n - 2) {
-            if total - cum[i + 1] < minArcGap { break }
-            if pointToSegmentDistance(tail, points[i], points[i + 1]) < threshold {
-                return true
-            }
-        }
-        return false
-    }
-
-    /// Thread-safe CoreGraphics rasterizer returning a CGImage + world-space rect.
-    /// Uses osu!stable-style concentric 3D cylindrical depth shading (outer dark rim -> luminous center spine)
-    /// so overlapping slider arms carve a clear dark valley between distinct 3D tubes, plus a clean tail-cap
-    /// contour arc whenever a slider folds back over itself and swallows its own tail border.
+    /// Thread-safe slider body rasterizer returning a CGImage + world-space rect.
+    /// Primary path: Metal GPU hardware depth-buffer renderer (exact osu!stable / lazer SDF shading,
+    /// zero onion-ring banding, zero broken edges). Falls back cleanly to CoreGraphics if Metal is unavailable.
     static func renderSliderImage(points: [CGPoint], borderSize: CGFloat, trackSize: CGFloat,
                                   borderColor: CGColor, trackColor: CGColor,
                                   targetScale: CGFloat, maxPixelSide: CGFloat,
@@ -843,7 +1165,7 @@ final class ObjectNode: SKNode {
             if p.y < minY { minY = p.y }
             if p.y > maxY { maxY = p.y }
         }
-        let pad = borderSize * 0.5 + 3
+        let pad = borderSize * 0.5 + 4
         let rect = CGRect(
             x: floor(minX - pad),
             y: floor(minY - pad),
@@ -857,15 +1179,62 @@ final class ObjectNode: SKNode {
         let pixelW = max(1, Int(ceil(rect.width * renderScale)))
         let pixelH = max(1, Int(ceil(rect.height * renderScale)))
 
-        guard let ctx = CGContext(
-            data: nil,
-            width: pixelW,
-            height: pixelH,
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: rgbColorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else { return nil }
+        let (tr, tg, tb, _) = rgbaComponents(trackColor)
+        let (br, bg, bb, _) = rgbaComponents(borderColor)
+
+        // osu!stable 3D cylindrical tube palette: dark outer rim -> smooth luminous center spine.
+        let outerRGBA: (CGFloat, CGFloat, CGFloat, CGFloat) = (tr * 0.45, tg * 0.45, tb * 0.45, 0.78)
+        let innerRGBA: (CGFloat, CGFloat, CGFloat, CGFloat) = (
+            min(1.0, tr * 1.40 + 0.19 + br * 0.10),
+            min(1.0, tg * 1.40 + 0.19 + bg * 0.10),
+            min(1.0, tb * 1.40 + 0.19 + bb * 0.10),
+            0.66
+        )
+        let borderRGBA: (CGFloat, CGFloat, CGFloat, CGFloat) = (br, bg, bb, 1.0)
+
+        if let metalImg = MetalSliderRenderer.shared?.render(
+            points: points,
+            rect: rect,
+            pixelW: pixelW,
+            pixelH: pixelH,
+            renderScale: renderScale,
+            borderSize: borderSize,
+            trackSize: trackSize,
+            borderRGBA: borderRGBA,
+            trackOuterRGBA: outerRGBA,
+            trackInnerRGBA: innerRGBA
+        ) {
+            return (metalImg, rect)
+        }
+
+        // CoreGraphics fallback (e.g. if app is backgrounded while prebaking)
+        return renderSliderImageCoreGraphics(
+            points: points, rect: rect, pixelW: pixelW, pixelH: pixelH,
+            borderSize: borderSize, trackSize: trackSize,
+            borderColor: borderColor,
+            outerRGBA: outerRGBA, innerRGBA: innerRGBA,
+            flatness: flatness, highQuality: highQuality
+        )
+    }
+
+    private static func renderSliderImageCoreGraphics(
+        points: [CGPoint], rect: CGRect, pixelW: Int, pixelH: Int,
+        borderSize: CGFloat, trackSize: CGFloat,
+        borderColor: CGColor,
+        outerRGBA: (CGFloat, CGFloat, CGFloat, CGFloat),
+        innerRGBA: (CGFloat, CGFloat, CGFloat, CGFloat),
+        flatness: CGFloat, highQuality: Bool
+    ) -> (image: CGImage, rect: CGRect)? {
+        guard let first = points.first,
+              let ctx = CGContext(
+                data: nil,
+                width: pixelW,
+                height: pixelH,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: rgbColorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else { return nil }
 
         ctx.setShouldAntialias(true)
         ctx.setAllowsAntialiasing(true)
@@ -887,73 +1256,25 @@ final class ObjectNode: SKNode {
         ctx.setLineCap(.round)
         ctx.setLineJoin(.round)
 
-        // 1. Crisp opaque slider border (matches osu!stable)
         ctx.setBlendMode(.normal)
         ctx.addPath(cgPath)
         ctx.setStrokeColor(borderColor)
         ctx.setLineWidth(borderSize)
         ctx.strokePath()
 
-        // 2. osu!stable 3D cylindrical tube interior: concentric .copy passes from widest (dark outer rim)
-        //    to narrowest (luminous center spine). Because each narrower stroke overwrites wider ones,
-        //    overlapping arms automatically preserve minimum-distance-to-centerline depth shading
-        //    (dark crease valley between arms, bright cylindrical ridge along each arm and tail).
-        let (tr, tg, tb, _) = rgbaComponents(trackColor)
-        let (br, bg, bb, _) = rgbaComponents(borderColor)
-
-        let r0 = tr * 0.48, g0 = tg * 0.48, b0 = tb * 0.48, a0: CGFloat = 0.78
-        let r1 = min(1.0, tr * 1.45 + 0.21 + br * 0.10)
-        let g1 = min(1.0, tg * 1.45 + 0.21 + bg * 0.10)
-        let b1 = min(1.0, tb * 1.45 + 0.21 + bb * 0.10)
-        let a1: CGFloat = 0.66
-
-        let fractions: [CGFloat] = highQuality
-            ? [1.00, 0.86, 0.72, 0.58, 0.44, 0.30, 0.16]
-            : [1.00, 0.72, 0.44, 0.16]
-
+        let steps = highQuality ? 10 : 5
         ctx.setBlendMode(.copy)
-        for frac in fractions {
-            let norm = max(0, min(1, (1.0 - frac) / 0.84))
-            let u = pow(norm, 1.35)
-            let cr = r0 + (r1 - r0) * u
-            let cg = g0 + (g1 - g0) * u
-            let cb = b0 + (b1 - b0) * u
-            let ca = a0 + (a1 - a0) * u
+        for step in 0..<steps {
+            let frac = 1.0 - (CGFloat(step) / CGFloat(steps)) * 0.86
+            let norm = max(0, min(1, (1.0 - frac) / 0.86))
+            let u = pow(norm, 1.15)
+            let cr = outerRGBA.0 + (innerRGBA.0 - outerRGBA.0) * u
+            let cg = outerRGBA.1 + (innerRGBA.1 - outerRGBA.1) * u
+            let cb = outerRGBA.2 + (innerRGBA.2 - outerRGBA.2) * u
+            let ca = outerRGBA.3 + (innerRGBA.3 - outerRGBA.3) * u
             ctx.addPath(cgPath)
             ctx.setStrokeColor(red: cr, green: cg, blue: cb, alpha: ca)
             ctx.setLineWidth(trackSize * frac)
-            ctx.strokePath()
-        }
-
-        // 3. When a slider folds back tightly so its tail cap gets swallowed by an earlier arm,
-        //    draw a clean rounded tail-cap border arc (facing along the final segment, never cutting
-        //    across the slider neck) so the exact tail edge remains unmistakable even on transparent-end skins.
-        if points.count >= 3, tailOverlapsEarlierSegment(points, borderSize: borderSize) {
-            let tail = points[points.count - 1]
-            var prev = points[points.count - 2]
-            if hypot(tail.x - prev.x, tail.y - prev.y) < 0.5, points.count >= 4 {
-                prev = points[points.count - 3]
-            }
-            let heading = atan2(tail.y - prev.y, tail.x - prev.x)
-            let borderThickness = max(2, (borderSize - trackSize) * 0.5)
-            let capRadius = (borderSize + trackSize) * 0.25
-            let arcHalf: CGFloat = .pi * 0.57
-
-            ctx.setBlendMode(.normal)
-            ctx.setLineCap(.round)
-
-            // Subtle dark drop-shadow rim outside the tail cap for crisp separation from the overlapped arm
-            ctx.addArc(center: tail, radius: capRadius + borderThickness * 0.28,
-                       startAngle: heading - arcHalf, endAngle: heading + arcHalf, clockwise: false)
-            ctx.setStrokeColor(red: 0, green: 0, blue: 0, alpha: 0.48)
-            ctx.setLineWidth(borderThickness * 0.55)
-            ctx.strokePath()
-
-            // Crisp translucent tail-cap border arc matching the slider's border color
-            ctx.addArc(center: tail, radius: capRadius,
-                       startAngle: heading - arcHalf, endAngle: heading + arcHalf, clockwise: false)
-            ctx.setStrokeColor(red: br, green: bg, blue: bb, alpha: 0.78)
-            ctx.setLineWidth(borderThickness * 0.72)
             ctx.strokePath()
         }
 
