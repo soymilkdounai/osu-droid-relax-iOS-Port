@@ -106,9 +106,13 @@ final class GameScene: SKScene {
     private var failStart: CFTimeInterval = 0
 
     // Objects
+    private let objectsLayer = SKNode()
     private var nextObject = 0
+    private var nextPrebake = 0
     private var spawnZ: CGFloat = 580
     private var active: [ObjectNode] = []
+    private let memProfile = RenderMemoryProfile.current
+    private let sliderPrebaker = SliderPrebaker(profile: RenderMemoryProfile.current)
     private var sliderBreaks = 0
     private var autoIndex = 0
     private var lastCursor = CGPoint.zero
@@ -183,6 +187,7 @@ final class GameScene: SKScene {
     private let statsLabel = SKLabelNode(fontNamed: "Menlo-Bold")
     private let loadingLabel = SKLabelNode(fontNamed: "HelveticaNeue-Light")
     private var skipButton: SKSpriteNode?
+    private var pauseButton: SKLabelNode?
     private var displayedScore = -1, displayedCombo = -1, displayedAccuracy = -1.0
     private var cursorNodes: [SKSpriteNode] = []
     private var trailPool: [SKSpriteNode] = []
@@ -327,6 +332,8 @@ final class GameScene: SKScene {
                 addChild(edge)
             }
         }
+        objectsLayer.zPosition = 0
+        addChild(objectsLayer)
         buildHUD()
 
         loadingLabel.text = L10n.t("加载中...", "Loading...")
@@ -361,6 +368,10 @@ final class GameScene: SKScene {
 
         // Pre-resolve shared textures and sprite specs before gameplay starts.
         objectResources = ObjectResources.build(cfg: cfg)
+        leadIn = max(1500, diff.preempt - (map.objects.first?.time ?? 0) + 500)
+        // Kick off opening slider prebaking immediately so background cores bake while textures/audio/video load.
+        prebakeUpcomingSliders(now: -leadIn, maxSchedule: 12)
+
         followPointSpec = Assets.textureAndSize("followpoint")
         if cachedLighting { lightingSpec = Assets.textureAndSize("lighting") }
         for result in [50, 100, 300] {
@@ -374,8 +385,9 @@ final class GameScene: SKScene {
             judgementSpecs[jName] = Assets.textureAndSize(jName)
         }
         let defaultJSpec = judgementSpecs["hit300"] ?? Assets.textureAndSize("hit300")
-        judgementPool.reserveCapacity(32)
-        for _ in 0..<32 {
+        let jPoolCount = memProfile.judgementPoolSize
+        judgementPool.reserveCapacity(jPoolCount)
+        for _ in 0..<jPoolCount {
             let sprite = SKSpriteNode(texture: defaultJSpec.0, size: defaultJSpec.1)
             sprite.zPosition = 1260
             sprite.isHidden = true
@@ -384,8 +396,9 @@ final class GameScene: SKScene {
         }
 
         let defaultPSpec = particleSpecs[300] ?? particleSpecs[100] ?? particleSpecs[50] ?? Assets.textureAndSize("particle300")
-        particlePool.reserveCapacity(90)
-        for _ in 0..<90 {
+        let pPoolCount = memProfile.particlePoolSize
+        particlePool.reserveCapacity(pPoolCount)
+        for _ in 0..<pPoolCount {
             let dot = SKSpriteNode(texture: defaultPSpec.0, size: defaultPSpec.1)
             dot.zPosition = 1230
             dot.isHidden = true
@@ -396,8 +409,9 @@ final class GameScene: SKScene {
         // Pre-allocate cursor trail ring buffer so 120Hz cursor movement allocates zero nodes.
         if cachedCursorTrail {
             let spec = Assets.textureAndSize("cursortrail")
-            trailPool.reserveCapacity(48)
-            for _ in 0..<48 {
+            let tPoolCount = memProfile.trailPoolSize
+            trailPool.reserveCapacity(tPoolCount)
+            for _ in 0..<tPoolCount {
                 let dot = SKSpriteNode(texture: spec.0, size: spec.1)
                 dot.setScale(cachedCursorScale)
                 dot.zPosition = 1780
@@ -447,6 +461,8 @@ final class GameScene: SKScene {
                                                name: UIApplication.willResignActiveNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(pauseGame),
                                                name: AVAudioSession.interruptionNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(handleMemoryWarning),
+                                               name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
     }
 
     private func collectBeatmapSounds() -> [String] {
@@ -481,6 +497,7 @@ final class GameScene: SKScene {
 
     override func willMove(from view: SKView) {
         player?.stop()
+        sliderPrebaker.cancelAll()
         cleanupBackgroundVideo()
         Sounds.shared.stopLoop()
         NotificationCenter.default.removeObserver(self)
@@ -595,7 +612,7 @@ final class GameScene: SKScene {
         }
 
         let item = AVPlayerItem(asset: asset)
-        item.preferredForwardBufferDuration = 1.0
+        item.preferredForwardBufferDuration = memProfile.videoForwardBufferSeconds
         for playerTrack in item.tracks where playerTrack.assetTrack?.mediaType == .audio {
             playerTrack.isEnabled = false
         }
@@ -769,6 +786,7 @@ final class GameScene: SKScene {
         pause.alpha = 0.5
         pause.zPosition = 2
         hud.addChild(pause)
+        pauseButton = pause
 
         if isReplay {
             let badge = SKLabelNode(fontNamed: "Menlo-Bold")
@@ -912,6 +930,7 @@ final class GameScene: SKScene {
         lastNow = now
 
         spawn(now)
+        prebakeUpcomingSliders(now: now)
         updateFollowPoints(now)
         updateComboBurst()
         processBreaks(now)
@@ -995,16 +1014,71 @@ final class GameScene: SKScene {
         let res = objectResources
         while nextObject < map.objects.count, map.objects[nextObject].time - preempt <= now {
             let object = map.objects[nextObject]
+            let prebaked = object.isSlider ? sliderPrebaker.take(index: nextObject) : nil
             let node = ObjectNode(object: object, color: palette[object.comboColor % paletteCount],
                                   scale: objectScale, preempt: preempt, hiddenMod: hidden,
                                   firstObject: nextObject == 0, cfg: cfg, fieldHeight: size.height,
-                                  convert: converter(for: object), resources: res)
+                                  convert: converter(for: object), resources: res,
+                                  prebakedBody: prebaked)
             node.zPosition = allocateObjectZ()
             node.alpha = 0
-            addChild(node)
+            objectsLayer.addChild(node)
             active.append(node)
             nextObject += 1
         }
+    }
+
+    /// Pre-bakes and GPU-preloads full slider textures on an Efficiency-core queue ahead of screen arrival.
+    private func prebakeUpcomingSliders(now: Double, maxSchedule: Int? = nil) {
+        guard let res = objectResources else { return }
+        if nextPrebake < nextObject {
+            nextPrebake = nextObject
+            sliderPrebaker.pruneBefore(nextObject)
+        }
+        let horizon = now + diff.preempt + memProfile.prebakeHorizonMs
+        let maxIndex = min(map.objects.count, nextObject + memProfile.prebakeMaxLookaheadObjects)
+        let limit = maxSchedule ?? memProfile.prebakeMaxPerFrame
+        var scheduled = 0
+        let palette = comboPalette
+        let paletteCount = max(1, palette.count)
+        let borderSize = 116 * objectScale
+        let trackSize = 101 * objectScale
+        let borderCG = res.sliderBorder.withAlphaComponent(1.0).cgColor
+        let overrideTrackCG = res.sliderTrackOverride?.withAlphaComponent(0.68).cgColor
+        let fullMaxPixel = memProfile.sliderFullMaxPixelSide
+
+        while scheduled < limit, nextPrebake < maxIndex, map.objects[nextPrebake].time <= horizon {
+            if !sliderPrebaker.hasBudget { break }
+            let idx = nextPrebake
+            nextPrebake += 1
+            let obj = map.objects[idx]
+            guard case let .slider(path, _, _, _) = obj.kind else { continue }
+            scheduled += 1
+            let trackCG: CGColor
+            if let overrideTrackCG {
+                trackCG = overrideTrackCG
+            } else {
+                var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+                palette[obj.comboColor % paletteCount].getRed(&r, green: &g, blue: &b, alpha: &a)
+                trackCG = UIColor(red: r * 0.35 + 0.04, green: g * 0.35 + 0.04, blue: b * 0.35 + 0.04, alpha: 0.68).cgColor
+            }
+            sliderPrebaker.schedule(
+                index: idx,
+                rawPoints: path.points,
+                convert: converter(for: obj),
+                borderSize: borderSize,
+                trackSize: trackSize,
+                borderColor: borderCG,
+                trackColor: trackCG,
+                renderScale: res.sliderRenderScale,
+                maxPixelSide: fullMaxPixel
+            )
+        }
+    }
+
+    @objc private func handleMemoryWarning() {
+        sliderPrebaker.trimForMemoryWarning()
+        nextPrebake = nextObject
     }
 
     /// Assigns strictly decreasing integer zPositions (step = 2.0) inside [100, 580] so earlier objects
@@ -1012,12 +1086,12 @@ final class GameScene: SKScene {
     private func allocateObjectZ() -> CGFloat {
         if spawnZ < 102 {
             var maxAlive: CGFloat = spawnZ
-            for case let obj as ObjectNode in children {
+            for case let obj as ObjectNode in objectsLayer.children {
                 if obj.zPosition > maxAlive { maxAlive = obj.zPosition }
             }
             let shift = 580 - maxAlive
             if shift > 0 {
-                for case let obj as ObjectNode in children {
+                for case let obj as ObjectNode in objectsLayer.children {
                     obj.zPosition += shift
                 }
                 spawnZ += shift
@@ -1764,7 +1838,9 @@ final class GameScene: SKScene {
         let first = map.objects.first?.time ?? 0
         player?.currentTime = max(0, first - 2500 + latency) / 1000
         lastAudio = -1
-        updateBackgroundVideo(now: songTime(), forceSeek: true)
+        let skippedNow = songTime()
+        prebakeUpcomingSliders(now: skippedNow)
+        updateBackgroundVideo(now: skippedNow, forceSeek: true)
         skipButton?.removeFromParent()
         skipButton = nil
     }
@@ -1919,9 +1995,10 @@ final class GameScene: SKScene {
             if returnToMenuAfterReplay { Router.shared.showMenu() } else { Router.shared.showSongSelect() }
             return
         }
-        if let touch = touches.first, state == .paused || state == .failed || state == .playing {
-            let names = nodes(at: touch.location(in: self)).compactMap(\.name)
-            if state != .playing {
+        if let touch = touches.first {
+            let loc = touch.location(in: self)
+            if state == .paused || state == .failed {
+                let names = nodes(at: loc).compactMap(\.name)
                 if names.contains("pause-continue") { resume() }
                 else if names.contains("pause-retry") {
                     if let replay {
@@ -1936,8 +2013,16 @@ final class GameScene: SKScene {
                 }
                 return
             }
-            if names.contains("pause") { pauseGame(); return }
-            if names.contains("skip") { skipIntro(); return }
+            if state == .playing {
+                if let pause = pauseButton, pause.frame.insetBy(dx: -18, dy: -16).contains(loc) {
+                    pauseGame()
+                    return
+                }
+                if let skip = skipButton, skip.frame.contains(loc) {
+                    skipIntro()
+                    return
+                }
+            }
         }
         guard !isReplay else { return }
         input.began(touches, in: self)
