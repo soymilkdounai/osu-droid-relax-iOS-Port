@@ -119,9 +119,8 @@ final class Router {
     }
 
     func showSettings() {
-        let nav = UINavigationController(rootViewController: SettingsController())
-        nav.modalPresentationStyle = .fullScreen
-        (host?.presentedViewController ?? host)?.present(nav, animated: true)
+        let settings = SettingsController()
+        (host?.presentedViewController ?? host)?.present(settings, animated: false)
     }
 
     func showDownloader() {

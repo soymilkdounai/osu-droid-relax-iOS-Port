@@ -290,19 +290,24 @@ final class SongSelectScene: SKScene, UIDocumentPickerDelegate {
                                          (Settings.shared.bool("favoritesOnly") ? "star.fill" : "star", "favourites"),
                                          ("square.and.arrow.down", "import"), ("icloud.and.arrow.down", "download"),
                                          ("gearshape", "settings")]
-        var x = size.width - 34
+        // Keep the rightmost Settings button comfortably inside the safe area & clear of rounded corners.
+        let rightEdge = size.width - max(74, Router.shared.safeInset + 40)
+        var x = rightEdge
         for (symbol, name) in items.reversed() {
+            let hitArea = SKSpriteNode(color: .clear, size: CGSize(width: 48, height: 48))
+            hitArea.name = name
+            hitArea.position = CGPoint(x: x, y: size.height - 28)
+            hitArea.zPosition = 25
             let icon = SKSpriteNode(texture: Self.symbol(symbol), size: CGSize(width: 30, height: 30))
             icon.name = name
-            icon.position = CGPoint(x: x, y: size.height - 26)
-            icon.zPosition = 25
-            addChild(icon)
+            hitArea.addChild(icon)
+            addChild(hitArea)
             if name == "favourites" { favouriteIcon = icon }
-            x -= 50
+            x -= 52
         }
         searchLabel.fontSize = 17
         searchLabel.horizontalAlignmentMode = .right
-        searchLabel.position = CGPoint(x: size.width - 20, y: size.height - 62)
+        searchLabel.position = CGPoint(x: rightEdge + 14, y: size.height - 62)
         searchLabel.zPosition = 25
         addChild(searchLabel)
     }
