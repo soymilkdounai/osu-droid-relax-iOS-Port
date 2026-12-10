@@ -16,8 +16,8 @@ struct SliderEvent {
     var progress: Double        // position along the path (0 = start, 1 = end)
 }
 
-/// Adaptive rendering cache & texture budget scaled automatically by device physical RAM.
-/// Targets maximum smoothness + Retina sharpness on 8 GB+ devices (e.g. iPhone 17) while staying safe on older devices.
+/// Adaptive rendering cache & texture budget tuned for rock-solid 120Hz frame pacing.
+/// Matches exact 1:1 native display pixel density (no wasteful supersampling) and avoids P-core contention.
 struct RenderMemoryProfile {
     let sliderFullMaxPixelSide: CGFloat
     let sliderFullRenderScale: CGFloat
@@ -27,6 +27,7 @@ struct RenderMemoryProfile {
     let sliderSnakeComplexScale: CGFloat
     let prebakeHorizonMs: Double
     let prebakeMaxLookaheadObjects: Int
+    let prebakeMaxPerFrame: Int
     let prebakeCacheBudgetBytes: Int
     let prebakeConcurrency: Int
     let snakeWorkerCount: Int
@@ -38,60 +39,65 @@ struct RenderMemoryProfile {
     static let current: RenderMemoryProfile = {
         let bytes = ProcessInfo.processInfo.physicalMemory
         let gb = Double(bytes) / 1_073_741_824.0
-        let screenScale = UIScreen.main.scale
+        // Scene height is 720pt; compute exact 1:1 physical pixel ratio (e.g. ~1.68 on iPhone 17).
+        let nativeShortSide = min(UIScreen.main.nativeBounds.width, UIScreen.main.nativeBounds.height)
+        let nativeScale = min(2.0, max(1.5, nativeShortSide / 720.0))
 
         if gb >= 7.0 {
             // 8 GB+ tier (iPhone 15 Pro / 16 / 17 series, M-series iPads)
             return RenderMemoryProfile(
-                sliderFullMaxPixelSide: 1536,
-                sliderFullRenderScale: min(2.5, screenScale),
-                sliderSnakeNormalMaxPixel: 768,
-                sliderSnakeComplexMaxPixel: 640,
-                sliderSnakeNormalScale: min(1.5, screenScale),
-                sliderSnakeComplexScale: min(1.25, screenScale),
-                prebakeHorizonMs: 10_000,
-                prebakeMaxLookaheadObjects: 80,
-                prebakeCacheBudgetBytes: 96 * 1024 * 1024,
-                prebakeConcurrency: 3,
-                snakeWorkerCount: 4,
-                judgementPoolSize: 64,
-                particlePoolSize: 180,
-                trailPoolSize: 96,
-                videoForwardBufferSeconds: 4.0
+                sliderFullMaxPixelSide: 1152,
+                sliderFullRenderScale: nativeScale,
+                sliderSnakeNormalMaxPixel: 512,
+                sliderSnakeComplexMaxPixel: 448,
+                sliderSnakeNormalScale: 1.0,
+                sliderSnakeComplexScale: 0.9,
+                prebakeHorizonMs: 5_000,
+                prebakeMaxLookaheadObjects: 36,
+                prebakeMaxPerFrame: 2,
+                prebakeCacheBudgetBytes: 48 * 1024 * 1024,
+                prebakeConcurrency: 1,
+                snakeWorkerCount: 2,
+                judgementPoolSize: 40,
+                particlePoolSize: 108,
+                trailPoolSize: 64,
+                videoForwardBufferSeconds: 2.5
             )
         } else if gb >= 5.0 {
             // 6 GB tier
             return RenderMemoryProfile(
-                sliderFullMaxPixelSide: 1280,
-                sliderFullRenderScale: min(2.0, screenScale),
-                sliderSnakeNormalMaxPixel: 768,
-                sliderSnakeComplexMaxPixel: 576,
-                sliderSnakeNormalScale: min(1.35, screenScale),
-                sliderSnakeComplexScale: min(1.15, screenScale),
-                prebakeHorizonMs: 6_000,
-                prebakeMaxLookaheadObjects: 48,
-                prebakeCacheBudgetBytes: 56 * 1024 * 1024,
-                prebakeConcurrency: 2,
-                snakeWorkerCount: 3,
-                judgementPoolSize: 48,
-                particlePoolSize: 135,
-                trailPoolSize: 72,
-                videoForwardBufferSeconds: 2.5
+                sliderFullMaxPixelSide: 1024,
+                sliderFullRenderScale: min(1.75, nativeScale),
+                sliderSnakeNormalMaxPixel: 480,
+                sliderSnakeComplexMaxPixel: 416,
+                sliderSnakeNormalScale: 0.95,
+                sliderSnakeComplexScale: 0.85,
+                prebakeHorizonMs: 4_000,
+                prebakeMaxLookaheadObjects: 24,
+                prebakeMaxPerFrame: 2,
+                prebakeCacheBudgetBytes: 32 * 1024 * 1024,
+                prebakeConcurrency: 1,
+                snakeWorkerCount: 2,
+                judgementPoolSize: 36,
+                particlePoolSize: 96,
+                trailPoolSize: 56,
+                videoForwardBufferSeconds: 2.0
             )
         } else {
             // 4 GB and below tier
             return RenderMemoryProfile(
-                sliderFullMaxPixelSide: 1024,
-                sliderFullRenderScale: min(2.0, screenScale),
-                sliderSnakeNormalMaxPixel: 640,
-                sliderSnakeComplexMaxPixel: 512,
-                sliderSnakeNormalScale: min(1.25, screenScale),
-                sliderSnakeComplexScale: min(1.0, screenScale),
-                prebakeHorizonMs: 3_500,
-                prebakeMaxLookaheadObjects: 24,
-                prebakeCacheBudgetBytes: 28 * 1024 * 1024,
+                sliderFullMaxPixelSide: 896,
+                sliderFullRenderScale: min(1.5, nativeScale),
+                sliderSnakeNormalMaxPixel: 448,
+                sliderSnakeComplexMaxPixel: 384,
+                sliderSnakeNormalScale: 0.9,
+                sliderSnakeComplexScale: 0.8,
+                prebakeHorizonMs: 3_000,
+                prebakeMaxLookaheadObjects: 16,
+                prebakeMaxPerFrame: 1,
+                prebakeCacheBudgetBytes: 20 * 1024 * 1024,
                 prebakeConcurrency: 1,
-                snakeWorkerCount: 2,
+                snakeWorkerCount: 1,
                 judgementPoolSize: 32,
                 particlePoolSize: 90,
                 trailPoolSize: 48,
@@ -175,13 +181,14 @@ struct ObjectResources {
 }
 
 struct SliderPrebakedBody {
-    let image: CGImage
+    let texture: SKTexture
     let rect: CGRect
     let polyline: [CGPoint]
     let estimatedBytes: Int
 }
 
-/// Lookahead multi-queue background baker for full slider body textures with RAM budget & memory-warning safety.
+/// Efficiency-core background baker that rasterizes AND pre-uploads slider SKTextures to Metal before spawn,
+/// eliminating both CPU rasterization and main-thread GPU upload hitches.
 final class SliderPrebaker {
     private let lock = NSLock()
     private var cache: [Int: SliderPrebakedBody] = [:]
@@ -238,18 +245,29 @@ final class SliderPrebaker {
                 trackColor: trackColor,
                 targetScale: renderScale,
                 maxPixelSide: maxPixelSide,
-                flatness: 0.25
+                flatness: 0.45
             )
+
+            guard let rendered else {
+                self.lock.lock()
+                self.inFlight.remove(index)
+                self.lock.unlock()
+                return
+            }
+
+            let tex = SKTexture(cgImage: rendered.image)
+            tex.filteringMode = .linear
+            let bytes = rendered.image.bytesPerRow * rendered.image.height
 
             self.lock.lock()
             self.inFlight.remove(index)
-            if !self.cancelled, let rendered {
-                let bytes = rendered.image.bytesPerRow * rendered.image.height
+            let stillActive = !self.cancelled
+            if stillActive {
                 if let old = self.cache[index] {
                     self.cachedBytes = max(0, self.cachedBytes - old.estimatedBytes)
                 }
                 self.cache[index] = SliderPrebakedBody(
-                    image: rendered.image,
+                    texture: tex,
                     rect: rendered.rect,
                     polyline: polyline,
                     estimatedBytes: bytes
@@ -257,6 +275,13 @@ final class SliderPrebaker {
                 self.cachedBytes += bytes
             }
             self.lock.unlock()
+
+            if stillActive {
+                // Trigger asynchronous Metal GPU upload ahead of spawn so main-thread draw never stalls.
+                DispatchQueue.main.async {
+                    SKTexture.preload([tex]) {}
+                }
+            }
         }
     }
 
@@ -353,7 +378,7 @@ final class ObjectNode: SKNode {
 
     private static let rgbColorSpace = CGColorSpaceCreateDeviceRGB()
     private static let snakeQueues: [DispatchQueue] = (0..<RenderMemoryProfile.current.snakeWorkerCount).map {
-        DispatchQueue(label: "osurelax.slider.snake.\($0)", qos: .userInteractive)
+        DispatchQueue(label: "osurelax.slider.snake.\($0)", qos: .userInitiated)
     }
     private static var nextSnakeQueueIndex = 0
     private let renderQueue: DispatchQueue
@@ -442,9 +467,7 @@ final class ObjectNode: SKNode {
 
             if let prebakedBody {
                 self.sliderPolyline = prebakedBody.polyline
-                let tex = SKTexture(cgImage: prebakedBody.image)
-                tex.filteringMode = .linear
-                self.sliderFullTexture = tex
+                self.sliderFullTexture = prebakedBody.texture
                 self.sliderFullRect = prebakedBody.rect
             } else {
                 let rawPolyline = path.points.map(convert)
@@ -804,7 +827,7 @@ final class ObjectNode: SKNode {
         ctx.setShouldAntialias(true)
         ctx.setAllowsAntialiasing(true)
         ctx.setFlatness(flatness)
-        ctx.interpolationQuality = .high
+        ctx.interpolationQuality = .low
         ctx.scaleBy(x: CGFloat(pixelW) / rect.width, y: CGFloat(pixelH) / rect.height)
         ctx.translateBy(x: -rect.minX, y: -rect.minY)
 
@@ -864,7 +887,7 @@ final class ObjectNode: SKNode {
                trackColor: sliderTrackCGColor,
                targetScale: sliderRenderScale,
                maxPixelSide: memProfile.sliderFullMaxPixelSide,
-               flatness: 0.25
+               flatness: 0.45
            ) {
             let tex = SKTexture(cgImage: rendered.image)
             tex.filteringMode = .linear
@@ -901,7 +924,7 @@ final class ObjectNode: SKNode {
                 trackColor: trackCG,
                 targetScale: targetScale,
                 maxPixelSide: fullMaxPixel,
-                flatness: 0.25
+                flatness: 0.45
             )
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
@@ -940,7 +963,7 @@ final class ObjectNode: SKNode {
         let complex = isComplexSlider
         let targetScale = complex ? memProfile.sliderSnakeComplexScale : memProfile.sliderSnakeNormalScale
         let maxPixelSide: CGFloat = complex ? memProfile.sliderSnakeComplexMaxPixel : memProfile.sliderSnakeNormalMaxPixel
-        let flatness: CGFloat = 0.5
+        let flatness: CGFloat = 0.65
 
         renderQueue.async { [weak self] in
             let rendered = Self.renderSliderImage(
@@ -1030,8 +1053,8 @@ final class ObjectNode: SKNode {
                         applyFullSliderBody()
                     }
                 } else if newAlpha > 0.01 {
-                    let minDelta = isComplexSlider ? 0.014 : 0.01
-                    let minInterval = isComplexSlider ? 20.0 : 16.0
+                    let minDelta = isComplexSlider ? 0.02 : 0.014
+                    let minInterval = isComplexSlider ? 32.0 : 24.0
                     let firstDraw = drawnRange.0 < 0
                     let deltaChanged = abs(from - drawnRange.0) > minDelta || abs(to - drawnRange.1) > minDelta
                     if firstDraw || (deltaChanged && (now - lastSnakeUpdate >= minInterval)) {
