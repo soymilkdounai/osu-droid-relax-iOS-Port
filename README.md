@@ -12,16 +12,9 @@ A fully offline port of the osu!droid relax client, made to support iOS devices.
 ## Installation methods
 
 1. PlumeImpactor (RECOMMENDED)
-2. BariStore (RECOMMENDED TOO)
-3. Sidestore
-4. App signers
-5. iLoader
-
-## How to install via BariStore (the easiest, no pc required)
-
-1. Install BariStore by following the instructions **[here](https://barismd.github.io/BariStore/)**!
-2. Open BariStore in a-Shell
-3. Sideload!
+2. SideStore
+3. App signers
+4. iLoader
 
 ## How to install via PlumeImpactor (beginner friendly I promise)
 

@@ -37,6 +37,58 @@ enum AudioLoader {
         await Task.detached(priority: .userInitiated) { playableURLSync(url) }.value
     }
 
+    /// Nightcore is faster AND higher. AVAudioPlayer's own `rate` keeps the pitch, so the song is copied once into a WAV
+    /// that claims a sample rate `factor` times higher (cached). Played at normal rate it sounds sped up with raised pitch.
+    static func nightcore(_ source: URL, factor: Double) async -> URL? {
+        await Task.detached(priority: .userInitiated) { nightcoreSync(source, factor: factor) }.value
+    }
+
+    static func nightcoreSync(_ source: URL, factor: Double) -> URL? {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: source.path)
+        let size = (attributes?[.size] as? NSNumber)?.intValue ?? 0
+        let stamp = (attributes?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let name = "nc-\(hash("\(source.path)|\(size)|\(stamp)|\(factor)"))"
+        let target = cacheFolder.appendingPathComponent("\(name).wav")
+        if FileManager.default.fileExists(atPath: target.path) { return target }
+        let temporary = cacheFolder.appendingPathComponent("\(name)-part.wav")
+        try? FileManager.default.removeItem(at: temporary)
+        guard writeRelabelled(source, to: temporary, factor: factor) else {
+            try? FileManager.default.removeItem(at: temporary)
+            return nil
+        }
+        try? FileManager.default.removeItem(at: target)
+        return (try? FileManager.default.moveItem(at: temporary, to: target)) != nil ? target : nil
+    }
+
+    private static func writeRelabelled(_ source: URL, to target: URL, factor: Double) -> Bool {
+        guard let input = try? AVAudioFile(forReading: source) else { return false }
+        let format = input.processingFormat
+        let settings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: format.sampleRate * factor,
+            AVNumberOfChannelsKey: Int(format.channelCount),
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsBigEndianKey: false
+        ]
+        guard let output = try? AVAudioFile(forWriting: target, settings: settings,
+                                            commonFormat: .pcmFormatFloat32, interleaved: false) else { return false }
+        let chunk: AVAudioFrameCount = 32768
+        guard let inBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: chunk),
+              let outBuffer = AVAudioPCMBuffer(pcmFormat: output.processingFormat, frameCapacity: chunk) else { return false }
+        let channels = Int(format.channelCount)
+        while input.framePosition < input.length {
+            do { try input.read(into: inBuffer, frameCount: chunk) } catch { return false }
+            let frames = inBuffer.frameLength
+            if frames == 0 { break }
+            guard let from = inBuffer.floatChannelData, let to = outBuffer.floatChannelData else { return false }
+            for channel in 0..<channels { memcpy(to[channel], from[channel], Int(frames) * MemoryLayout<Float>.size) }
+            outBuffer.frameLength = frames
+            do { try output.write(from: outBuffer) } catch { return false }
+        }
+        return true
+    }
+
     private static func decode(_ source: URL, to target: URL) -> Bool {
         var channels: Int32 = 0, rate: Int32 = 0
         var samples: UnsafeMutablePointer<Int16>?

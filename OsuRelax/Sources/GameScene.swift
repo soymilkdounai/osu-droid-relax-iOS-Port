@@ -39,6 +39,11 @@ final class GameScene: SKScene {
     private var latency: Double = 0
     private var pausedAt: CFTimeInterval = 0
     private var failStart: CFTimeInterval = 0
+    /// File time x audioScale = song time (1.5 when the pitched Nightcore copy of the song is playing).
+    private var audioScale = 1.0
+    // Nightcore drum beat: kick and clap on the beats, hat between them, crash every 4 bars.
+    private var ncBeats: [(time: Double, names: [String])] = []
+    private var ncNext = 0
 
     // Objects
     private var nextObject = 0
@@ -155,15 +160,23 @@ final class GameScene: SKScene {
         addChild(loadingLabel)
 
         let audio = BeatmapFiles.audio(map.audioFile, in: map.folder) ?? map.folder.appendingPathComponent(map.audioFile)
+        let wantsNightcore = mods.has(.nightCore)
+        let rate = mods.rate
         Task { [weak self] in
             let url = await AudioLoader.playable(audio)
+            // Nightcore needs the pitch raised too, which only a re-labelled copy of the song can do.
+            var pitched: URL?
+            if wantsNightcore, let url { pitched = await AudioLoader.nightcore(url, factor: rate) }
             guard let self else { return }
-            self.begin(audioURL: url)
+            self.begin(audioURL: pitched ?? url, audioScale: pitched == nil ? 1 : rate)
         }
     }
 
-    private func begin(audioURL: URL?) {
+    /// `audioScale` is how much faster the audio file itself already runs than the original song (1.5 for the
+    /// pitched Nightcore copy, otherwise 1), so file time can be turned back into song time.
+    private func begin(audioURL: URL?, audioScale: Double) {
         guard state == .loading else { return }
+        self.audioScale = audioScale
         guard let audioURL, let p = try? AVAudioPlayer(contentsOf: audioURL) else {
             loadingLabel.text = "This song's audio could not be played.\nTap to go back."
             loadingLabel.numberOfLines = 0
@@ -174,8 +187,9 @@ final class GameScene: SKScene {
         p.enableRate = true
         p.volume = Settings.shared.musicVolume
         p.prepareToPlay()
-        p.rate = Float(mods.rate)
+        p.rate = Float(mods.rate / audioScale)
         player = p
+        if mods.has(.nightCore) { ncBeats = nightcoreBeats(songLength: p.duration * 1000 * audioScale) }
         loadingLabel.removeFromParent()
 
         var names = ["hitcircle", "hitcircleoverlay", "approachcircle", "sliderfollowcircle", "sliderendcircle",
@@ -191,7 +205,8 @@ final class GameScene: SKScene {
         fpsClock = startHost
         state = .playing
         Sounds.shared.preload(["normal-hitnormal", "soft-hitnormal", "drum-hitnormal", "combobreak",
-                               "normal-slidertick", "normal-sliderslide", "failsound", "sectionpass", "sectionfail"])
+                               "normal-slidertick", "normal-sliderslide", "failsound", "sectionpass", "sectionfail"]
+                              + (mods.has(.nightCore) ? ["nightcore-kick", "nightcore-clap", "nightcore-hat", "nightcore-finish"] : []))
         NotificationCenter.default.addObserver(self, selector: #selector(pauseGame),
                                                name: UIApplication.willResignActiveNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(pauseGame),
@@ -202,7 +217,7 @@ final class GameScene: SKScene {
         player?.stop()
         Sounds.shared.stopLoop()
         // The fail sample keeps playing after Retry / Back unless it is cut here.
-        Sounds.shared.stop(["failsound"])
+        Sounds.shared.stop(["failsound", "nightcore-finish"])
         NotificationCenter.default.removeObserver(self)
         Assets.beatmapFolder = nil
         Sounds.shared.beatmapFolder = nil
@@ -309,13 +324,50 @@ final class GameScene: SKScene {
     private func songTime() -> Double {
         let host = CACurrentMediaTime()
         if audioStarted, let p = player {
-            let audio = p.currentTime * 1000
+            let audio = p.currentTime * 1000 * audioScale
             if audio != lastAudio { lastAudio = audio; lastHost = host }
             var estimate = lastAudio + (host - lastHost) * 1000 * mods.rate
             if abs(estimate - audio) > 40 { estimate = audio }
             return estimate - latency
         }
         return (host - startHost) * 1000 * mods.rate - leadIn - latency
+    }
+
+    // MARK: nightcore beat
+
+    /// 4/4 grid from every red timing line: kick on beats 1 and 3, clap on 2 and 4, hat on the off-beats and a crash
+    /// together with the kick at the start of every fourth bar.
+    private func nightcoreBeats(songLength: Double) -> [(time: Double, names: [String])] {
+        let lines = map.timing.filter { $0.uninherited && $0.beatLength >= 100 }
+        var beats: [(time: Double, names: [String])] = []
+        for (i, line) in lines.enumerated() {
+            let end = i + 1 < lines.count ? lines[i + 1].time : songLength
+            // The first line also fills the time before it, so the beat starts with the song.
+            var k = i == 0 ? -Int(max(0, line.time) / line.beatLength) : 0
+            var t = line.time + Double(k) * line.beatLength
+            while t < end - 1, beats.count < 200_000 {
+                let inBar = ((k % 4) + 4) % 4
+                var names = [inBar % 2 == 0 ? "nightcore-kick" : "nightcore-clap"]
+                if ((k % 16) + 16) % 16 == 0 { names.append("nightcore-finish") }
+                if t >= 0 { beats.append((t, names)) }
+                let half = t + line.beatLength / 2
+                if half < end - 1, half >= 0 { beats.append((half, ["nightcore-hat"])) }
+                k += 1
+                t = line.time + Double(k) * line.beatLength
+            }
+        }
+        return beats.sorted { $0.time < $1.time }
+    }
+
+    private func playNightcoreBeats(_ now: Double) {
+        guard mods.has(.nightCore) else { return }
+        while ncNext < ncBeats.count, ncBeats[ncNext].time <= now {
+            let beat = ncBeats[ncNext]
+            ncNext += 1
+            // Beats skipped by the intro skip or a lag spike stay silent instead of piling up.
+            guard now - beat.time < 120 else { continue }
+            for name in beat.names { Sounds.shared.play(name, volume: name == "nightcore-hat" ? 0.5 : 0.9) }
+        }
     }
 
     // MARK: frame
@@ -348,6 +400,7 @@ final class GameScene: SKScene {
         let now = songTime()
         let dt = lastNow < -9000 ? 0 : max(0, now - lastNow)
         lastNow = now
+        playNightcoreBeats(now)
 
         spawn(now)
         updateFollowPoints(now)
@@ -1013,7 +1066,7 @@ final class GameScene: SKScene {
 
     private func skipIntro() {
         let first = map.objects.first?.time ?? 0
-        player?.currentTime = max(0, first - 2500 + latency) / 1000
+        player?.currentTime = max(0, first - 2500 + latency) / 1000 / audioScale
         lastAudio = -1
         skipButton?.removeFromParent()
         skipButton = nil
@@ -1045,7 +1098,7 @@ final class GameScene: SKScene {
 
     private func failAnimation() {
         let t = CACurrentMediaTime() - failStart
-        player?.rate = Float(max(0.3, mods.rate * (1 - t / 1.4)))
+        player?.rate = Float(max(0.3, mods.rate / audioScale * (1 - t / 1.4)))
         player?.volume = Settings.shared.musicVolume * Float(max(0, 1 - t / 1.8))
         if t > 1.5, state == .failing {
             player?.stop()
