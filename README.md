@@ -39,4 +39,6 @@ You will need a PC, a cable that supports data transfer, and your iOS device.
 I sincerely thank whoever sends support and feedback, it means a lot to me :)
 
 Port by @soymilksekai on TikTok & @meisukes on X, original APK by PayToUse on GitHub. :)
-You can join the discord group through this link:https://discord.gg/7mP8PjbzFn
+
+You can join the discord group through this 
+link:https://discord.gg/7mP8PjbzFn
